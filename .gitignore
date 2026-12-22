@@ -1,6 +1,8 @@
 /target/
 /offline-vendor/
-/plugins/
+/plugins/duxcameraplugin/moc_*.cpp
+/plugins/duxcameraplugin/*.moc
+/plugins/duxcameraplugin/*.o
 *.so
 *.o
 *.moc
