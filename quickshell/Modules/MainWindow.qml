@@ -12,6 +12,7 @@ import qs.DCommon.Widgets
 
 FloatingWindow {
     id: window
+    visible: true
 
     property bool settingsOpen: false
     property bool beautyOpen: false
