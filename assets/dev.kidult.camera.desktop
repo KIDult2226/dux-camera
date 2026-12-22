@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Dux Camera
+Name[zh_CN]=Dux 相机
+GenericName=Camera
+GenericName[zh_CN]=相机
+Comment=Native Y900 camera with GPU beauty preview and Iris hardware video encoding
+Comment[zh_CN]=Y900 原生相机：GPU 美颜预览、Iris 硬件录像与 Dux 图库联动
+Exec=duxcamera run
+Icon=dev.kidult.camera
+Terminal=false
+Categories=AudioVideo;Video;Graphics;Photography;
+StartupNotify=true
+Keywords=camera;photo;video;record;相机;拍照;录像;

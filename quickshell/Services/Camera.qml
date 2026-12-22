@@ -1,0 +1,382 @@
+pragma Singleton
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import Quickshell
+import qs.Common
+import qs.Services
+import qs.DCommon.Common
+
+Singleton {
+    id: root
+
+    property var cameras: []
+    property string cameraId: ""
+    property string cameraName: ""
+    property bool opening: false
+    property bool streaming: false
+    property bool recording: false
+    property bool recordingBusy: false
+    property bool photoBusy: false
+    property string errorMessage: ""
+    property string framePath: ""
+    property int frameSeq: 0
+    property int previewWidth: 0
+    property int previewHeight: 0
+    property int sensorWidth: 0
+    property int sensorHeight: 0
+    property bool lensAvailable: false
+    property string lastPhotoPath: ""
+    property string lastVideoPath: ""
+    property string lastThumbPath: ""
+    property var videoSummary: ({})
+    property var algoStatus: ({})
+    property real zoom: 1.0
+    property string mode: "photo"
+    property int recordingStartedAtMs: 0
+    property int recordingElapsedMs: 0
+    property bool focusRingVisible: false
+    property real focusX: 0
+    property real focusY: 0
+
+    signal toast(string text)
+    signal focusRequested(real x, real y)
+
+    readonly property bool ready: streaming && !opening
+    readonly property string activeCodec: SettingsData.videoCodec === "hevc" ? "hevc" : "h264"
+    readonly property string activeCameraLabel: {
+        const c = currentCamera();
+        return c ? displayName(c) : (cameraId !== "" ? cameraId : "相机");
+    }
+
+    function currentCamera() {
+        for (const camera of root.cameras) {
+            if (camera.id === root.cameraId)
+                return camera;
+        }
+        return root.cameras.length > 0 ? root.cameras[0] : null;
+    }
+
+    function displayName(camera) {
+        if (!camera)
+            return "相机";
+        const id = String(camera.id || "");
+        if (id.indexOf("sc820acs") >= 0)
+            return "前置 · SC820ACS";
+        if (id.indexOf("ov13b10") >= 0)
+            return "后置主摄 · OV13B10";
+        if (id.indexOf("ov02b10") >= 0)
+            return "后置广角 · OV02B10";
+        return String(camera.name || id) + (camera.facing === "front" ? " · 前置" : (camera.facing === "back" ? " · 后置" : ""));
+    }
+
+    function registerEvents() {
+        Backend.subscribe("preview.frame", data => {
+            if (!data)
+                return;
+            root.framePath = data.path || root.framePath;
+            root.frameSeq = data.sequence || 0;
+            root.previewWidth = data.width || root.previewWidth;
+            root.previewHeight = data.height || root.previewHeight;
+            if (!root.streaming) {
+                root.streaming = true;
+                root.opening = false;
+                root.errorMessage = "";
+            }
+        });
+        Backend.subscribe("camera.opened", data => {
+            if (!data)
+                return;
+            root.sensorWidth = data.width || root.sensorWidth;
+            root.sensorHeight = data.height || root.sensorHeight;
+            root.lensAvailable = Boolean(data.lens);
+        });
+        Backend.subscribe("camera.closed", _data => {
+            root.streaming = false;
+            root.opening = false;
+            root.recording = false;
+            root.recordingBusy = false;
+            root.framePath = "";
+            root.previewWidth = 0;
+            root.previewHeight = 0;
+            root.photoBusy = false;
+        });
+        Backend.subscribe("camera.failed", data => {
+            root.opening = false;
+            root.streaming = false;
+            root.recording = false;
+            root.recordingBusy = false;
+            root.errorMessage = data && data.error ? String(data.error) : "相机发生错误";
+            root.toast(root.errorMessage);
+        });
+        Backend.subscribe("photo.captured", _data => {
+            root.photoBusy = true;
+        });
+        Backend.subscribe("photo.saved", data => {
+            root.photoBusy = false;
+            if (data && data.path) {
+                root.lastPhotoPath = data.path;
+                root.lastThumbPath = data.path;
+                root.toast("已保存 · " + data.path.split("/").pop());
+            }
+        });
+        Backend.subscribe("photo.failed", data => {
+            root.photoBusy = false;
+            const error = data && data.error ? String(data.error) : "保存照片失败";
+            root.errorMessage = error;
+            root.toast(error);
+        });
+        Backend.subscribe("recording.started", data => {
+            root.recording = true;
+            root.recordingBusy = false;
+            if (data && data.path)
+                root.lastVideoPath = data.path;
+        });
+        Backend.subscribe("recording.saved", data => {
+            root.recording = false;
+            root.recordingBusy = false;
+            root.recordingElapsedMs = 0;
+            if (data) {
+                root.videoSummary = data;
+                if (data.path) {
+                    root.lastVideoPath = data.path;
+                    root.lastThumbPath = data.path;
+                }
+                const secs = ((data.duration_ms || 0) / 1000).toFixed(1);
+                const detail = data.dropped ? (" · 丢帧 " + data.dropped) : "";
+                root.toast("硬件编码完成 · " + secs + " 秒 · " + (data.codec || "") + detail);
+            }
+        });
+        Backend.subscribe("recording.failed", data => {
+            root.recording = false;
+            root.recordingBusy = false;
+            const error = data && data.error ? String(data.error) : "录像失败";
+            root.errorMessage = error;
+            root.toast(error);
+        });
+    }
+
+    function refreshAlgoStatus() {
+        Backend.call("algo.status", null, res => {
+            if (!res.error)
+                root.algoStatus = res;
+        });
+    }
+
+    function refreshCameras() {
+        if (!Backend.connected)
+            return;
+        Backend.call("camera.list", null, res => {
+            if (res.error) {
+                root.errorMessage = String(res.error);
+                return;
+            }
+            const list = Array.isArray(res) ? res : [];
+            root.cameras = list;
+            if (list.length === 0) {
+                root.errorMessage = "Braun 没有发现相机";
+                return;
+            }
+            const existing = root.currentCamera();
+            if (root.cameraId === "" || !existing || existing.id !== root.cameraId) {
+                let chosen = null;
+                for (const camera of list) {
+                    if (camera.facing === "back" && camera.role === "main") {
+                        chosen = camera;
+                        break;
+                    }
+                }
+                if (!chosen) {
+                    for (const camera of list) {
+                        if (camera.facing === "back") {
+                            chosen = camera;
+                            break;
+                        }
+                    }
+                }
+                if (!chosen)
+                    chosen = list[0];
+                root.openCamera(chosen.id);
+            }
+        });
+    }
+
+    function openCamera(id) {
+        if (!id || root.opening)
+            return;
+        root.opening = true;
+        root.streaming = false;
+        root.errorMessage = "";
+        root.framePath = "";
+        root.frameSeq = 0;
+        root.previewWidth = 0;
+        root.previewHeight = 0;
+        root.cameraId = id;
+        const selected = currentCamera();
+        root.cameraName = selected ? displayName(selected) : id;
+        Backend.call("camera.open", {
+            "id": id
+        }, res => {
+            if (res.error) {
+                root.opening = false;
+                root.streaming = false;
+                root.errorMessage = String(res.error);
+                root.toast(root.errorMessage);
+                return;
+            }
+            root.sensorWidth = res.sensor_width || 0;
+            root.sensorHeight = res.sensor_height || 0;
+            root.lensAvailable = Boolean(res.lens);
+            root.framePath = res.frame_ring || root.framePath;
+        });
+    }
+
+    function cycleCamera() {
+        if (root.opening || root.cameras.length < 2)
+            return;
+        let index = -1;
+        for (let i = 0; i < root.cameras.length; i++) {
+            if (root.cameras[i].id === root.cameraId) {
+                index = i;
+                break;
+            }
+        }
+        const next = root.cameras[(index + 1) % root.cameras.length];
+        if (next)
+            root.openCamera(next.id);
+    }
+
+    function setCamera(id) {
+        if (id !== root.cameraId && !root.opening)
+            root.openCamera(id);
+    }
+
+    function setMode(nextMode) {
+        if (root.recording && nextMode !== "video")
+            root.toggleRecording();
+        root.mode = nextMode;
+    }
+
+    function shoot() {
+        if (root.photoBusy || root.recording || root.opening || !root.streaming)
+            return;
+        if (root.mode === "video") {
+            root.toggleRecording();
+            return;
+        }
+        root.photoBusy = true;
+        Backend.call("camera.shoot", null, res => {
+            if (res.error) {
+                root.photoBusy = false;
+                root.errorMessage = String(res.error);
+                root.toast(root.errorMessage);
+            }
+        });
+    }
+
+    function toggleRecording() {
+        if (root.recordingBusy || root.opening || !root.streaming)
+            return;
+        if (!root.recording) {
+            if (root.previewWidth === 0 || root.previewHeight === 0) {
+                root.toast("等待预览稳定后再开始录像");
+                return;
+            }
+            root.recordingBusy = true;
+            Backend.call("recording.start", {
+                "codec": root.activeCodec,
+                "fps": 30,
+                "bitrate": root.activeCodec === "hevc" ? 8000000 : 8000000,
+                "gop": 60
+            }, res => {
+                if (res.error) {
+                    root.recordingBusy = false;
+                    root.recording = false;
+                    root.errorMessage = String(res.error);
+                    root.toast(root.errorMessage);
+                    return;
+                }
+                root.recording = true;
+                root.recordingBusy = false;
+                root.recordingStartedAtMs = Date.now();
+                root.recordingElapsedMs = 0;
+                root.lastVideoPath = res.path || "";
+                root.toast("Iris 硬件编码 · " + String(res.codec || "").toUpperCase() + " · " + (res.device || "/dev/video16"));
+            });
+        } else {
+            root.recordingBusy = true;
+            Backend.call("recording.stop", null, res => {
+                root.recordingBusy = false;
+                if (res.error) {
+                    root.recording = false;
+                    root.errorMessage = String(res.error);
+                    root.toast(root.errorMessage);
+                    return;
+                }
+                root.recording = false;
+                root.videoSummary = res;
+                if (res.path) {
+                    root.lastVideoPath = res.path;
+                    root.lastThumbPath = res.path;
+                }
+            });
+        }
+    }
+
+    function focusAt(x, y) {
+        root.focusX = x;
+        root.focusY = y;
+        root.focusRingVisible = true;
+        root.focusRequested(x, y);
+        if (root.streaming)
+            Backend.call("camera.focus", {"x": x, "y": y}, null);
+    }
+
+    function setZoom(value) {
+        const z = Math.max(1.0, Math.min(4.0, value));
+        if (Math.abs(z - root.zoom) < 0.01)
+            return;
+        root.zoom = z;
+        if (root.streaming)
+            Backend.call("camera.zoom", {"zoom": z}, null);
+    }
+
+    function openGallery() {
+        if (root.lastThumbPath !== "")
+            Quickshell.execDetached(["dgallery", "ipc", "ui.open", "path=" + root.lastThumbPath]);
+        else
+            Quickshell.execDetached(["dgallery"]);
+    }
+
+    function dismissFocus() {
+        root.focusRingVisible = false;
+    }
+
+    Component.onCompleted: {
+        registerEvents();
+        if (Backend.connected) {
+            refreshCameras();
+            refreshAlgoStatus();
+        }
+    }
+
+    Connections {
+        target: Backend
+        function onConnectedChanged() {
+            if (Backend.connected) {
+                root.refreshCameras();
+                root.refreshAlgoStatus();
+            }
+        }
+    }
+
+    Timer {
+        interval: 250
+        repeat: true
+        running: root.recording
+        onTriggered: {
+            if (root.recordingStartedAtMs > 0)
+                root.recordingElapsedMs = Date.now() - root.recordingStartedAtMs;
+        }
+    }
+}

@@ -1,0 +1,757 @@
+//! JSON-line IPC backend and camera session orchestration.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::braun_client::{self, BraunSession};
+use crate::braun_proto::{self, Reply, Request};
+use crate::enc_sys::Codec;
+use crate::recorder::Recorder;
+use crate::shm_ring::FrameRing;
+
+type Subscribers = Arc<Mutex<Vec<(u64, Arc<Mutex<UnixStream>>)>>>;
+
+#[derive(Default, Clone, Debug)]
+pub struct PreviewState {
+    pub width: u32,
+    pub height: u32,
+    pub ready: bool,
+}
+
+pub struct Backend {
+    ring: Arc<FrameRing>,
+    subscribers: Subscribers,
+    connection_seq: AtomicU64,
+    camera: Mutex<Option<ActiveCamera>>,
+    next_shot: AtomicU32,
+}
+
+struct ActiveCamera {
+    id: String,
+    send_socket: Arc<OwnedFd>,
+    stop: Arc<AtomicBool>,
+    join: JoinHandle<()>,
+    preview: Arc<Mutex<PreviewState>>,
+    shot_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+}
+
+struct OpenedInfo {
+    id: String,
+    width: u32,
+    height: u32,
+    lens: bool,
+    ring: String,
+}
+
+impl Backend {
+    pub fn new(ring: Arc<FrameRing>) -> Arc<Self> {
+        Arc::new(Self {
+            ring,
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            connection_seq: AtomicU64::new(1),
+            camera: Mutex::new(None),
+            next_shot: AtomicU32::new(1),
+        })
+    }
+
+    pub fn ring_path(&self) -> &str {
+        self.ring.path()
+    }
+
+    pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        let backend = self.clone();
+        thread::Builder::new()
+            .name("duxcamera-ipc".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let Ok(writer_stream) = stream.try_clone() else {
+                        continue;
+                    };
+                    let writer = Arc::new(Mutex::new(writer_stream));
+                    let id = backend
+                        .connection_seq
+                        .fetch_add(1, Ordering::Relaxed);
+                    backend
+                        .subscribers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((id, writer.clone()));
+                    let backend_conn = backend.clone();
+                    let writer_conn = writer.clone();
+                    thread::spawn(move || {
+                        backend_conn.handle_connection(stream, writer_conn, id);
+                    });
+                }
+            })
+            .expect("spawn IPC accept thread");
+    }
+
+    fn handle_connection(
+        &self,
+        stream: UnixStream,
+        writer: Arc<Mutex<UnixStream>>,
+        id: u64,
+    ) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(&line) {
+                Ok(request) => {
+                    let req_id = request.get("id").cloned().unwrap_or(Value::Null);
+                    let method = request
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let params = request.get("params").cloned().unwrap_or(Value::Null);
+                    match self.dispatch(method, &params) {
+                        Ok(result) => json!({"id": req_id, "result": result}),
+                        Err(error) => json!({"id": req_id, "error": error}),
+                    }
+                }
+                Err(error) => json!({"id": null, "error": format!("invalid JSON: {error}")}),
+            };
+            write_json_line(&writer, &response);
+        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(conn_id, _)| *conn_id != id);
+    }
+
+    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, String> {
+        match method {
+            "version" => Ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": 1,
+                "backend": "rust",
+            })),
+            "subscribe" => Ok(json!({"ok": true})),
+            "camera.list" => {
+                let cameras = braun_client::cameras()?;
+                serde_json::to_value(cameras).map_err(|e| e.to_string())
+            }
+            "camera.open" => {
+                let id = param_str(params, "id").ok_or_else(|| "missing camera id".to_string())?;
+                let info = self.open_camera(&id)?;
+                Ok(json!({
+                    "id": info.id,
+                    "sensor_width": info.width,
+                    "sensor_height": info.height,
+                    "lens": info.lens,
+                    "frame_ring": info.ring,
+                }))
+            }
+            "camera.close" => {
+                self.close_camera()?;
+                Ok(json!({"ok": true}))
+            }
+            "camera.focus" => {
+                let x = param_f32(params, "x").ok_or_else(|| "missing x".to_string())?;
+                let y = param_f32(params, "y").ok_or_else(|| "missing y".to_string())?;
+                self.send_request(&Request::Focus(x, y), &[])?;
+                Ok(json!({"ok": true}))
+            }
+            "camera.zoom" => {
+                let zoom = param_f32(params, "zoom").unwrap_or(1.0).max(1.0);
+                self.send_request(&Request::Zoom(zoom), &[])?;
+                Ok(json!({"ok": true, "zoom": zoom}))
+            }
+            "camera.shoot" => self.shoot(params),
+            "recording.start" => self.recording_start(params),
+            "recording.stop" => self.recording_stop(),
+            "algo.status" => Ok(json!({
+                "beauty_preview": "gpu-shader",
+                "stock_libraries": {
+                    "loaded": false,
+                    "direct_load_probed": true,
+                    "note": "ArcSoft/BST/Meishe arm64 libs load under glibc shim + cleared ELF versions; JNI/API wiring pending",
+                },
+            })),
+            "ui.show" => Ok(json!({"ok": true})),
+            "ui.quit" => {
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(60));
+                    std::process::exit(0);
+                });
+                Ok(json!({"ok": true}))
+            }
+            other => Err(format!("unknown method: {other}")),
+        }
+    }
+
+    fn open_camera(&self, id: &str) -> Result<OpenedInfo, String> {
+        self.close_camera()?;
+        let session = braun_client::open_camera(id)?;
+        let dup_fd = unsafe { libc::dup(session.raw_fd()) };
+        if dup_fd < 0 {
+            return Err(format!("dup Braun socket: {}", std::io::Error::last_os_error()));
+        }
+        let send_socket = Arc::new(unsafe { OwnedFd::from_raw_fd(dup_fd) });
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = Arc::new(Mutex::new(PreviewState::default()));
+        let shot_paths = Arc::new(Mutex::new(HashMap::new()));
+        let recorder = Arc::new(Mutex::new(None::<Recorder>));
+        let subscribers = self.subscribers.clone();
+        let ring = self.ring.clone();
+        let (opened_tx, opened_rx) = mpsc::channel::<Result<OpenedInfo, String>>();
+        self.ring.reset();
+        let id_owned = id.to_string();
+        let camera_id_for_thread = id_owned.clone();
+        let preview_thread = preview.clone();
+        let shots_thread = shot_paths.clone();
+        let recorder_thread = recorder.clone();
+        let stop_thread = stop.clone();
+        let join = thread::Builder::new()
+            .name(format!("braun-{id}"))
+            .spawn(move || {
+                let result = camera_thread(
+                    camera_id_for_thread,
+                    session,
+                    stop_thread,
+                    subscribers,
+                    ring,
+                    preview_thread,
+                    shots_thread,
+                    recorder_thread,
+                    opened_tx,
+                );
+                let _ = result;
+            })
+            .map_err(|e| format!("spawn camera thread: {e}"))?;
+        let active = ActiveCamera {
+            id: id_owned,
+            send_socket,
+            stop,
+            join,
+            preview,
+            shot_paths,
+            recorder,
+        };
+        *self.camera.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
+        match opened_rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(error)) => {
+                let _ = self.close_camera();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = self.close_camera();
+                Err("timed out opening camera".into())
+            }
+        }
+    }
+
+    fn close_camera(&self) -> Result<(), String> {
+        let active = {
+            let mut guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+            guard.take()
+        };
+        let Some(active) = active else {
+            return Ok(());
+        };
+        active.stop.store(true, Ordering::SeqCst);
+        let _ = braun_proto::send(
+            active.send_socket.as_raw_fd(),
+            &Request::Close.encode(),
+            &[],
+        );
+        if let Some(rec) = active
+            .recorder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let dropped = rec.dropped_frames();
+            match rec.stop() {
+                Ok(summary) => {
+                    emit_to(
+                        &self.subscribers,
+                        "recording.saved",
+                        recording_json(&summary, dropped),
+                    );
+                }
+                Err(error) => {
+                    emit_to(
+                        &self.subscribers,
+                        "recording.failed",
+                        json!({"error": error}),
+                    );
+                }
+            }
+        }
+        let _ = active.join.join();
+        Ok(())
+    }
+
+    fn send_request(&self, request: &Request, fds: &[i32]) -> Result<(), String> {
+        let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err("no camera is open".into());
+        };
+        braun_proto::send(active.send_socket.as_raw_fd(), &request.encode(), fds)
+            .map_err(|e| format!("send Braun request: {e}"))
+    }
+
+    fn shoot(&self, params: &Value) -> Result<Value, String> {
+        let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err("no camera is open".into());
+        };
+        let path = match param_str(params, "path") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => default_photo_path(),
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        let file = File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let shot = self.next_shot.fetch_add(1, Ordering::Relaxed);
+        active
+            .shot_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(shot, path.clone());
+        braun_proto::send(
+            active.send_socket.as_raw_fd(),
+            &Request::Shoot(shot).encode(),
+            &[file.as_raw_fd()],
+        )
+        .map_err(|e| format!("send Shoot: {e}"))?;
+        drop(file);
+        Ok(json!({
+            "shot": shot,
+            "path": path.to_string_lossy(),
+        }))
+    }
+
+    fn recording_start(&self, params: &Value) -> Result<Value, String> {
+        let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err("no camera is open".into());
+        };
+        if active
+            .recorder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            return Err("recording already in progress".into());
+        }
+        let preview = active
+            .preview
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if !preview.ready || preview.width == 0 || preview.height == 0 {
+            return Err("preview is not ready yet".into());
+        }
+        let codec = param_str(params, "codec")
+            .and_then(|value| Codec::parse(&value))
+            .unwrap_or(Codec::H264);
+        let fps = param_usize(params, "fps").unwrap_or(30).clamp(1, 120);
+        let bitrate = param_usize(params, "bitrate").unwrap_or(8_000_000);
+        let gop = param_usize(params, "gop").unwrap_or(fps * 2);
+        let path = match param_str(params, "path") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => default_video_path(),
+        };
+        let recorder = Recorder::start(path.clone(), codec, fps, bitrate, gop);
+        let path_string = recorder.path.clone();
+        let rec_codec = recorder.codec.as_str().to_string();
+        *active.recorder.lock().unwrap_or_else(|p| p.into_inner()) = Some(recorder);
+        let data = json!({
+            "path": path_string,
+            "codec": rec_codec,
+            "fps": fps,
+            "bitrate": bitrate,
+            "gop": gop,
+            "width": preview.width & !1,
+            "height": preview.height & !1,
+            "device": crate::recorder::encoder_device(),
+        });
+        emit_to(&self.subscribers, "recording.started", data.clone());
+        Ok(data)
+    }
+
+    fn recording_stop(&self) -> Result<Value, String> {
+        let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err("no camera is open".into());
+        };
+        let recorder = active
+            .recorder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(recorder) = recorder else {
+            return Err("no recording in progress".into());
+        };
+        let dropped = recorder.dropped_frames();
+        match recorder.stop() {
+            Ok(summary) => {
+                let result = recording_json(&summary, dropped);
+                emit_to(&self.subscribers, "recording.saved", result.clone());
+                Ok(result)
+            }
+            Err(error) => {
+                emit_to(
+                    &self.subscribers,
+                    "recording.failed",
+                    json!({"error": error}),
+                );
+                Err(error)
+            }
+        }
+    }
+}
+
+fn recording_json(summary: &crate::mp4::Mp4Summary, dropped: u64) -> Value {
+    json!({
+        "path": summary.path,
+        "bytes": summary.bytes,
+        "samples": summary.samples,
+        "keyframes": summary.keyframes,
+        "width": summary.width,
+        "height": summary.height,
+        "fps": summary.fps,
+        "codec": summary.codec,
+        "duration_ms": summary.duration_ms,
+        "dropped": dropped,
+    })
+}
+
+fn camera_thread(
+    id: String,
+    mut session: BraunSession,
+    stop: Arc<AtomicBool>,
+    subscribers: Subscribers,
+    ring: Arc<FrameRing>,
+    preview: Arc<Mutex<PreviewState>>,
+    shot_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    recorder: Arc<Mutex<Option<Recorder>>>,
+    opened_tx: mpsc::Sender<Result<OpenedInfo, String>>,
+) {
+    let mut opened = false;
+    let mut result_sent = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            if !result_sent {
+                let _ = opened_tx.send(Err("camera open cancelled".into()));
+            }
+            break;
+        }
+        match session.next(false) {
+            Ok(Some(reply)) => {
+                if !opened {
+                    match reply {
+                        Reply::Opened {
+                            width,
+                            height,
+                            lens,
+                            ..
+                        } => {
+                            opened = true;
+                            result_sent = true;
+                            let info = OpenedInfo {
+                                id: id.clone(),
+                                width,
+                                height,
+                                lens,
+                                ring: ring.path().to_string(),
+                            };
+                            let _ = opened_tx.send(Ok(info));
+                            emit_to(
+                                &subscribers,
+                                "camera.opened",
+                                json!({
+                                    "id": id,
+                                    "width": width,
+                                    "height": height,
+                                    "lens": lens,
+                                    "frame_ring": ring.path(),
+                                }),
+                            );
+                        }
+                        Reply::Failed(0, error) => {
+                            result_sent = true;
+                            let _ = opened_tx.send(Err(error));
+                            stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        _ => {}
+                    }
+                } else if !handle_reply(
+                    &mut session,
+                    reply,
+                    &stop,
+                    &subscribers,
+                    &ring,
+                    &preview,
+                    &shot_paths,
+                    &recorder,
+                ) {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = session.poll(30);
+            }
+            Err(error) => {
+                if !result_sent {
+                    let _ = opened_tx.send(Err(error.to_string()));
+                } else {
+                    emit_to(
+                        &subscribers,
+                        "camera.failed",
+                        json!({"id": id, "error": error.to_string()}),
+                    );
+                }
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    emit_to(&subscribers, "camera.closed", json!({"id": id}));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reply(
+    session: &mut BraunSession,
+    reply: Reply,
+    stop: &AtomicBool,
+    subscribers: &Subscribers,
+    ring: &FrameRing,
+    preview: &Mutex<PreviewState>,
+    shot_paths: &Mutex<HashMap<u32, PathBuf>>,
+    recorder: &Mutex<Option<Recorder>>,
+) -> bool {
+    match reply {
+        Reply::Opened { .. } => true,
+        Reply::Frame {
+            slot,
+            width,
+            height,
+            sequence,
+        } => {
+            let Some(frame) = session.frame(slot, width, height) else {
+                let _ = session.send(&Request::Release(slot), &[]);
+                return true;
+            };
+            let publish = ring.publish(width, height, frame);
+            let recording = recorder
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            let record_copy = recording.then(|| frame.to_vec());
+            let _ = session.send(&Request::Release(slot), &[]);
+            match publish {
+                Ok(seq) => {
+                    {
+                        let mut p = preview.lock().unwrap_or_else(|p| p.into_inner());
+                        p.width = width;
+                        p.height = height;
+                        p.ready = true;
+                    }
+                    emit_to(
+                        subscribers,
+                        "preview.frame",
+                        json!({
+                            "sequence": seq,
+                            "braun_sequence": sequence,
+                            "width": width,
+                            "height": height,
+                            "path": ring.path(),
+                        }),
+                    );
+                    if let Some(bgra) = record_copy {
+                        if let Some(rec) = recorder
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                        {
+                            rec.try_push(width as usize, height as usize, bgra);
+                        }
+                    }
+                }
+                Err(error) => {
+                    emit_to(
+                        subscribers,
+                        "camera.failed",
+                        json!({"id": "", "error": format!("frame publish: {error}")}),
+                    );
+                    stop.store(true, Ordering::SeqCst);
+                    return false;
+                }
+            }
+            true
+        }
+        Reply::Captured(shot) => {
+            emit_to(subscribers, "photo.captured", json!({"shot": shot}));
+            true
+        }
+        Reply::Saved(shot) => {
+            let path = shot_paths
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&shot);
+            let path_string = path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            emit_to(
+                subscribers,
+                "photo.saved",
+                json!({"shot": shot, "path": path_string}),
+            );
+            if let Some(path) = path {
+                notify_gallery(path);
+            }
+            true
+        }
+        Reply::Failed(shot, error) => {
+            if shot == 0 {
+                emit_to(
+                    subscribers,
+                    "camera.failed",
+                    json!({"id": "", "error": error}),
+                );
+                stop.store(true, Ordering::SeqCst);
+                false
+            } else {
+                shot_paths
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&shot);
+                emit_to(
+                    subscribers,
+                    "photo.failed",
+                    json!({"shot": shot, "error": error}),
+                );
+                true
+            }
+        }
+    }
+}
+
+fn notify_gallery(path: PathBuf) {
+    thread::spawn(move || {
+        // Dux Gallery rescans when it is already running. If it is not,
+        // Pictures/DuxCamera will be picked up on the next start/scan.
+        let _ = path;
+        if let Ok(mut child) = std::process::Command::new("dgallery")
+            .args(["ipc", "library.scan"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            let _ = child.wait();
+        }
+    });
+}
+
+fn emit_to(subscribers: &Subscribers, event: &str, data: Value) {
+    let line = match serde_json::to_string(&json!({"event": event, "data": data})) {
+        Ok(line) => line + "\n",
+        Err(_) => return,
+    };
+    let targets: Vec<Arc<Mutex<UnixStream>>> = subscribers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(_, stream)| stream.clone())
+        .collect();
+    for stream in targets {
+        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.write_all(line.as_bytes());
+        let _ = guard.flush();
+    }
+}
+
+fn write_json_line(stream: &Arc<Mutex<UnixStream>>, value: &Value) {
+    if let Ok(mut line) = serde_json::to_string(value) {
+        line.push('\n');
+        let mut guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = guard.write_all(line.as_bytes());
+        let _ = guard.flush();
+    }
+}
+
+fn param_str(params: &Value, key: &str) -> Option<String> {
+    params.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn param_f32(params: &Value, key: &str) -> Option<f32> {
+    params.get(key).and_then(Value::as_f64).map(|v| v as f32)
+}
+
+fn param_usize(params: &Value, key: &str) -> Option<usize> {
+    params
+        .get(key)
+        .and_then(|value| value.as_u64())
+        .map(|v| v as usize)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/kidult226"))
+}
+
+fn pictures_dir() -> PathBuf {
+    match std::env::var_os("XDG_PICTURES_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home_dir().join("Pictures"),
+    }
+}
+
+fn videos_dir() -> PathBuf {
+    match std::env::var_os("XDG_VIDEOS_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home_dir().join("Videos"),
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn default_photo_path() -> PathBuf {
+    pictures_dir()
+        .join("DuxCamera")
+        .join(format!("IMG_{}.jpg", unix_timestamp()))
+}
+
+pub fn default_video_path() -> PathBuf {
+    videos_dir()
+        .join("DuxCamera")
+        .join(format!("VID_{}.mp4", unix_timestamp()))
+}

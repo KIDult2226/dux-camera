@@ -1,0 +1,13 @@
+LIBC {
+    global: __dux_abi_marker;
+    local: *;
+};
+LIBC_N {
+    global: __dux_abi_marker;
+} LIBC;
+LIBC_O {
+    global: __dux_abi_marker;
+} LIBC_N;
+LIBC_R {
+    global: __dux_abi_marker;
+} LIBC_O;

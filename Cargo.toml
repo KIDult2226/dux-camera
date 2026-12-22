@@ -1,0 +1,26 @@
+[package]
+name = "dux-camera"
+version = "0.1.0"
+edition = "2021"
+description = "Dux native camera and hardware-encoded video recorder for Y900"
+license = "MIT"
+
+[[bin]]
+name = "duxcamera"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = "5"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+opt-level = 2

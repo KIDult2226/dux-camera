@@ -1,0 +1,13 @@
+/target/
+/offline-vendor/
+/plugins/
+*.so
+*.o
+*.moc
+moc_*.cpp
+duxcameraplugin.moc
+quickshell/Plugins/DuxCamera/libduxcameraplugin.so
+*.log
+/tmp/
+__pycache__/
+*.pyc
