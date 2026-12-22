@@ -193,6 +193,12 @@ impl Backend {
             "ui.quit" => {
                 thread::spawn(|| {
                     thread::sleep(Duration::from_millis(60));
+                    let pid = std::process::id();
+                    let _ = std::fs::remove_file(format!("/dev/shm/duxcamera-{pid}.frame"));
+                    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/tmp"));
+                    let _ = std::fs::remove_file(runtime.join(format!("duxcamera-{pid}.sock")));
                     std::process::exit(0);
                 });
                 Ok(json!({"ok": true}))
