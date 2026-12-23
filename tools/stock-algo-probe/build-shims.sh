@@ -15,5 +15,5 @@ done
 ln -sf /usr/lib/libEGL.so.1 "$DEST/libEGL.so"
 ln -sf /usr/lib/libGLESv2.so.2 "$DEST/libGLESv2.so"
 ln -sf /usr/lib/libGLESv2.so.2 "$DEST/libGLESv3.so"
-ln -sf "$DEST/liblog.so" "$DEST/libandroid.so"
-ln -sf "$DEST/liblog.so" "$DEST/libjnigraphics.so"
+ln -sf liblog.so "$DEST/libandroid.so"
+ln -sf liblog.so "$DEST/libjnigraphics.so"
