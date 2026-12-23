@@ -9,8 +9,9 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **硬件录像**：直接 V4L2 `/dev/video16`（Iris 编码器）状态化 M2M，NV12 输入 → H.264/HEVC，内置纯 Rust MP4 封装（ftyp/moov/mdat、PTS/DTS、样本表）。无 ffmpeg/GStreamer 子进程。保存到 `~/Videos/DuxCamera/VID_*.mp4`。
 - **录像音频**：默认从 PipeWire/PulseAudio 默认输入源采集 48 kHz 立体声（`libpulse-simple` 直接进程内采集），`libfdk-aac` 编码 AAC-LC 128 kbps，写入 MP4 第二轨（mp4a/esds）；设置面板可关闭（`recordAudio`，关闭后仅视频轨）；CLI `record` 默认带音频，可用 `--no-audio` 关闭。
 - **录像期间拍照**：支持录像中抓拍 JPEG（`camera.shoot` 与录像并行），状态机防止重复触发。
+- **对焦反馈**：当前 `ov02b10`/`sc820acs` 均为定焦镜头（无 VCM），后端 `camera.focus` 返回 `fixed_focus:true` 而不报错；点击预览显示 1.5 s 聚焦环并 toast「定焦镜头 · 已锁定」。具备镜头的相机继续转发 Braun 对焦请求。
 - **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜）。
-- **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润与暖阳/清透 look，预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且原生滤镜时不计算。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
+- **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 先做 3×3 可分离亮度细节/色度降噪（`dx_denoise_bgra`），再应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润与暖阳/清透 look，预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且原生滤镜时不计算。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
 - **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览相同的皮肤蒙版/柔化/美白/红润/滤镜公式处理（`native/beauty.c`，-O3 -ffast-math）；录像使用 live 管线的同一处理后帧，不再重复烘焙。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
 
