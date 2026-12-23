@@ -20,6 +20,7 @@ use crate::braun_proto::{self, Reply, Request};
 use crate::enc_sys::Codec;
 use crate::recorder::Recorder;
 use crate::shm_ring::FrameRing;
+use crate::stock::{LiveEffects, LiveStockProcessor};
 
 type Subscribers = Arc<Mutex<Vec<(u64, Arc<Mutex<UnixStream>>)>>>;
 
@@ -45,6 +46,7 @@ struct ActiveCamera {
     stop: Arc<AtomicBool>,
     join: JoinHandle<()>,
     preview: Arc<Mutex<PreviewState>>,
+    effects: Arc<Mutex<LiveEffects>>,
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
 }
@@ -218,6 +220,28 @@ impl Backend {
                 }))
             }
             "camera.shoot" => self.shoot(params),
+            "camera.effects" => {
+                let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(active) = guard.as_ref() else {
+                    return Err("no camera is open".into());
+                };
+                let current = active
+                    .effects
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let next = parse_live_effects(params, &current);
+                *active.effects.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+                let (bst_ok, bst_note) = crate::stock::bst_available();
+                Ok(json!({
+                    "ok": true,
+                    "stock_filter": next.stock_filter,
+                    "filter_strength": next.filter_strength,
+                    "bokeh": next.bokeh,
+                    "bst_available": bst_ok,
+                    "note": bst_note,
+                }))
+            }
             "recording.start" => self.recording_start(params),
             "recording.stop" => self.recording_stop(),
             "algo.status" => {
@@ -236,7 +260,8 @@ impl Backend {
                         "available": bst_available,
                         "engines": ["scene", "bokeh", "filter"],
                         "photo_scope": "still_filter_and_bokeh",
-                        "video_scope": "not_applied",
+                        "preview_scope": "live_filter_and_bokeh",
+                        "video_scope": "live_filter_and_bokeh",
                         "note": bst_note,
                     },
                 }))
@@ -288,6 +313,10 @@ impl Backend {
         let send_socket = Arc::new(unsafe { OwnedFd::from_raw_fd(dup_fd) });
         let stop = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(Mutex::new(PreviewState::default()));
+        let effects = Arc::new(Mutex::new(LiveEffects {
+            filter_strength: 10,
+            ..LiveEffects::default()
+        }));
         let shot_jobs = Arc::new(Mutex::new(HashMap::new()));
         let recorder = Arc::new(Mutex::new(None::<Recorder>));
         let subscribers = self.subscribers.clone();
@@ -297,6 +326,7 @@ impl Backend {
         let id_owned = id.to_string();
         let camera_id_for_thread = id_owned.clone();
         let preview_thread = preview.clone();
+        let effects_thread = effects.clone();
         let shots_thread = shot_jobs.clone();
         let recorder_thread = recorder.clone();
         let stop_thread = stop.clone();
@@ -310,6 +340,7 @@ impl Backend {
                     subscribers,
                     ring,
                     preview_thread,
+                    effects_thread,
                     shots_thread,
                     recorder_thread,
                     opened_tx,
@@ -323,6 +354,7 @@ impl Backend {
             stop,
             join,
             preview,
+            effects,
             shot_jobs,
             recorder,
         };
@@ -361,12 +393,17 @@ impl Backend {
             .take()
         {
             let dropped = rec.dropped_frames();
+            let effects_snapshot = active
+                .effects
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             match rec.stop() {
                 Ok(summary) => {
                     emit_to(
                         &self.subscribers,
                         "recording.saved",
-                        recording_json(&summary, dropped),
+                        recording_json(&summary, dropped, Some(&effects_snapshot)),
                     );
                 }
                 Err(error) => {
@@ -485,6 +522,13 @@ impl Backend {
             .unwrap_or(true);
         let beauty = params.get("beauty").and_then(BeautySettings::from_json);
         let beauty_active = beauty.is_some();
+        let current_effects = active
+            .effects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let effects = parse_live_effects(params, &current_effects);
+        *active.effects.lock().unwrap_or_else(|p| p.into_inner()) = effects.clone();
         let path = match param_str(params, "path") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => default_video_path(),
@@ -504,6 +548,8 @@ impl Backend {
             "device": crate::recorder::encoder_device(),
             "audio": audio,
             "beauty": beauty_active,
+            "stock_filter": effects.stock_filter,
+            "bokeh": effects.bokeh,
         });
         emit_to(&self.subscribers, "recording.started", data.clone());
         Ok(data)
@@ -523,9 +569,14 @@ impl Backend {
             return Err("no recording in progress".into());
         };
         let dropped = recorder.dropped_frames();
+        let effects_snapshot = active
+            .effects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         match recorder.stop() {
             Ok(summary) => {
-                let result = recording_json(&summary, dropped);
+                let result = recording_json(&summary, dropped, Some(&effects_snapshot));
                 emit_to(&self.subscribers, "recording.saved", result.clone());
                 Ok(result)
             }
@@ -541,7 +592,35 @@ impl Backend {
     }
 }
 
-fn recording_json(summary: &crate::mp4::Mp4Summary, dropped: u64) -> Value {
+fn parse_live_effects(params: &Value, current: &LiveEffects) -> LiveEffects {
+    let stock_filter = match params.get("stock_filter") {
+        Some(value) => value
+            .as_i64()
+            .filter(|number| *number >= 0)
+            .map(|number| number.min(7) as u32),
+        None => current.stock_filter,
+    };
+    let filter_strength = params
+        .get("filter_strength")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 100) as u32)
+        .unwrap_or_else(|| current.filter_strength.clamp(1, 100));
+    let bokeh = params
+        .get("bokeh")
+        .and_then(Value::as_bool)
+        .unwrap_or(current.bokeh);
+    LiveEffects {
+        stock_filter,
+        filter_strength: if filter_strength == 0 { 10 } else { filter_strength },
+        bokeh,
+    }
+}
+
+fn recording_json(
+    summary: &crate::mp4::Mp4Summary,
+    dropped: u64,
+    effects: Option<&LiveEffects>,
+) -> Value {
     json!({
         "path": summary.path,
         "bytes": summary.bytes,
@@ -563,6 +642,8 @@ fn recording_json(summary: &crate::mp4::Mp4Summary, dropped: u64) -> Value {
         "audio_error": summary.audio_error,
         "beauty": summary.beauty_baked,
         "dropped": dropped,
+        "stock_filter": effects.and_then(|e| e.stock_filter),
+        "bokeh": effects.map(|e| e.bokeh).unwrap_or(false),
     })
 }
 
@@ -573,12 +654,14 @@ fn camera_thread(
     subscribers: Subscribers,
     ring: Arc<FrameRing>,
     preview: Arc<Mutex<PreviewState>>,
+    effects: Arc<Mutex<LiveEffects>>,
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
     opened_tx: mpsc::Sender<Result<OpenedInfo, String>>,
 ) {
     let mut opened = false;
     let mut result_sent = false;
+    let mut live_stock = LiveStockProcessor::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             if !result_sent {
@@ -633,6 +716,8 @@ fn camera_thread(
                     &subscribers,
                     &ring,
                     &preview,
+                    &effects,
+                    &mut live_stock,
                     &shot_jobs,
                     &recorder,
                 ) {
@@ -669,6 +754,8 @@ fn handle_reply(
     subscribers: &Subscribers,
     ring: &FrameRing,
     preview: &Mutex<PreviewState>,
+    effects: &Mutex<LiveEffects>,
+    live_stock: &mut LiveStockProcessor,
     shot_jobs: &Mutex<HashMap<u32, ShotJob>>,
     recorder: &Mutex<Option<Recorder>>,
 ) -> bool {
@@ -684,13 +771,33 @@ fn handle_reply(
                 let _ = session.send(&Request::Release(slot), &[]);
                 return true;
             };
-            let publish = ring.publish(width, height, frame);
+            let effects_snapshot = effects
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             let recording = recorder
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .is_some();
-            let record_copy = recording.then(|| frame.to_vec());
-            let _ = session.send(&Request::Release(slot), &[]);
+            let (publish, record_copy) = if effects_snapshot.active() {
+                let mut processed = frame.to_vec();
+                // Release the Braun slot before the (potentially ~100 ms)
+                // stock bokeh pass so the next preview frame can arrive.
+                let _ = session.send(&Request::Release(slot), &[]);
+                let _ = live_stock.apply_bgra(
+                    width as usize,
+                    height as usize,
+                    &mut processed,
+                    &effects_snapshot,
+                );
+                let publish = ring.publish(width, height, &processed);
+                (publish, recording.then_some(processed))
+            } else {
+                let publish = ring.publish(width, height, frame);
+                let record_copy = recording.then(|| frame.to_vec());
+                let _ = session.send(&Request::Release(slot), &[]);
+                (publish, record_copy)
+            };
             match publish {
                 Ok(seq) => {
                     {

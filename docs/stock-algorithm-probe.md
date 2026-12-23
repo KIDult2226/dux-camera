@@ -70,11 +70,31 @@ feeds the current 800x600 preview frame; verified on Y900 (init=0, process=0,
 - **Stock filter** (`libBSTFilter.so` + `bst/filter/bst_filter_config.cfg`):
   `bstFilterInit` / `bstProcessFilter` with NV12 input/output, `filter-no`
   0..7 (stock effect IDs 1..8, `BstFilterMap` + 100 - 100) and stock strength
-  10. Filter runs in `camera.shoot` only when a stock filter is selected.
-  **Photo-only boundary**: filter/bokeh are not applied to video or live preview.
+  10. Applied in `camera.shoot` and live preview/video.
+- **Live preview + video**: the backend runs persistent `duxcamera-bst
+  serve-filter` and `serve-bokeh` helper processes (one per engine, lazy
+  spawned on `camera.effects`). Each camera frame is released back to Braun
+  immediately, converted BGRA->NV12, processed (bokeh first, then filter),
+  converted NV12->BGRA, published to the shared preview ring, and forwarded to
+  the hardware recorder. `camera.effects` updates the active filter/bokeh
+  configuration without reopening the camera. The helper reserves a duplicate
+  protocol fd and redirects stock-library stdout logs to stderr so library
+  `printf` output cannot desync the binary protocol.
+  - Filter worker: ~4–5 ms per 600x800/800x600 frame.
+  - Bokeh worker: no-face ~10 ms; with a detected face ~125–155 ms (still model).
+    The stock `BSTAI_preview` model returns -9 on the CPU render path in this
+    helper, so live preview/video intentionally uses the working `BSTAI_still`
+    model at preview resolution.
+  - Recorder timestamps: when effects lower the frame delivery rate, the
+    recorder repeats the previous NV12 frame until the next camera frame
+    reaches the wall-clock target at the requested fps, keeping MP4 duration
+    and AAC edit-list alignment correct.
+  - QML: `camera.effects` is sent after camera open and on mode/stock-filter/
+    bokeh changes; photo filter is selectable in 拍照/人像/专业 etc, bokeh is
+    enabled in 人像 and 录像 modes.
 
 Photo post-processing (`stock::process_photo_stock`) decodes the saved JPEG to
-NV12 (`native/beauty.c`), runs the optional stock filter then bokeh, and
+NV12 (`native/beauty.c`), runs bokeh then the optional stock filter, and
 re-encodes at JPEG quality 95. Under qemu user-mode OpenMP in the stock filter
 crashes in `__emutls_get_address`; `duxcamera-bst` supports `DUXCAMERA_BST_NO_OMP=1`
 to patch `GOMP_parallel` to a direct call, and the backend sets it for filter
@@ -83,14 +103,20 @@ helper spawns (still uses the same LUTs, single-threaded).
 ## Not yet done
 
 - Meishe beauty (`libNvEffectSdkCore.so`) remains direct-load / `JNI_OnLoad`
-  probed only; no JavaVM/effect parameter plumbing yet.
+  probed only; stock assets `com_zui_camera.lic`, `ms_face106_v3.0.0.model`,
+  `warm.mslut`, `zrDY.mslut` are located, but the Meishe JNI native-method
+  table, EGL/GLES render core, asset package manager and license plumbing are
+  not wired. The clean-room GPU beauty shader and CPU beauty bake remain the
+  active beauty path.
 - Static C++ constructors are still skipped for the private library copies;
   BST bokeh/scene need selective `.init_array` entries (`safe`), while the
   filter path works without them.
-- The clean-room GPU beauty shader in `quickshell/Common/Shaders/beauty.frag`
-  remains independent of these binaries; stock filter/bokeh are photo-only.
 - Stock scene IDs 15/unknown map to 未识别; 8/10/11 labels come from the stock
   `str_bst_ai_scene_*` resource table and still need real-scene confirmation.
+- Live bokeh with a detected face is CPU-bound (~7 fps at 800x600); recording
+  fills gaps with repeated frames, so the video's effective face-bokeh update
+  rate is lower than 30 fps. The 600x800 OV02B10 preview is processed at its
+  native preview size.
 
 ## Reproduce
 

@@ -101,6 +101,7 @@ Singleton {
                 root.errorMessage = "";
                 hdrFirstTimer.restart();
                 sceneFirstTimer.restart();
+                root.applyEffects();
                 if (root.mode === "night")
                     root.sendControlsRaw(false, 0.8, 0, 0, 0);
                 else if (root.mode === "pro")
@@ -298,6 +299,7 @@ Singleton {
             root.sensorHeight = res.sensor_height || 0;
             root.lensAvailable = Boolean(res.lens);
             root.framePath = res.frame_ring || root.framePath;
+            root.applyEffects();
         });
     }
 
@@ -371,6 +373,23 @@ Singleton {
         };
     }
 
+    function effectsPayload() {
+        return {
+            "stock_filter": SettingsData.stockFilter,
+            "filter_strength": 10,
+            "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video")
+        };
+    }
+
+    function applyEffects() {
+        if (!Backend.connected || root.cameraId === "")
+            return;
+        Backend.call("camera.effects", root.effectsPayload(), res => {
+            if (res.error)
+                root.errorMessage = String(res.error);
+        });
+    }
+
     function shoot() {
         if (root.photoBusy || root.recording || root.opening || !root.streaming)
             return;
@@ -409,7 +428,10 @@ Singleton {
                 "bitrate": root.activeCodec === "hevc" ? 8000000 : 8000000,
                 "gop": 60,
                 "audio": SettingsData.recordAudio,
-                "beauty": root.beautyPayload()
+                "beauty": root.beautyPayload(),
+                "stock_filter": SettingsData.stockFilter,
+                "filter_strength": 10,
+                "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video")
             }, res => {
                 if (res.error) {
                     root.recordingBusy = false;
@@ -491,6 +513,18 @@ Singleton {
             }
         }
     }
+
+    Connections {
+        target: SettingsData
+        function onStockFilterChanged() {
+            root.applyEffects();
+        }
+        function onStockBokehChanged() {
+            root.applyEffects();
+        }
+    }
+
+    onModeChanged: root.applyEffects()
 
     Timer {
         id: hdrFirstTimer

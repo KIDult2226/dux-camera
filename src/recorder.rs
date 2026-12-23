@@ -161,6 +161,22 @@ unsafe extern "C" fn packet_callback(ctx: *mut c_void, data: *const u8, len: usi
     }
 }
 
+fn encode_nv12(encoder: &mut HardwareEncoder, writer: &mut Mp4Writer, nv12: &[u8]) -> Result<(), String> {
+    let mut sink = Sink {
+        writer,
+        error: None,
+    };
+    encoder.push(
+        nv12,
+        &mut sink as *mut Sink<'_> as *mut c_void,
+        packet_callback,
+    )?;
+    if let Some(error) = sink.error {
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Recorder {
     pub fn start(
         path: PathBuf,
@@ -261,6 +277,8 @@ fn worker(
     let mut audio_worker: Option<AudioWorker> = None;
     let mut video_start: Option<Instant> = None;
     let mut frames = 0usize;
+    let mut encoded_total: u64 = 0;
+    let mut last_nv12: Option<Vec<u8>> = None;
     let mut error: Option<String> = None;
 
     while let Ok(message) = rx.recv() {
@@ -328,22 +346,33 @@ fn worker(
                     error = Some("MP4 writer missing".into());
                     continue;
                 };
-                let mut sink = Sink {
-                    writer: writer_ref,
-                    error: None,
-                };
-                if let Err(e) = enc.push(
-                    &nv12,
-                    &mut sink as *mut Sink<'_> as *mut c_void,
-                    packet_callback,
-                ) {
+                // If preview processing (stock bokeh is ~100 ms at 800x600)
+                // holds back camera frames, repeat the previous frame before
+                // encoding the new one, keeping the MP4 duration aligned with
+                // wall-clock time and the AAC edit list. Normally this loop
+                // does not run.
+                let target = ((frame_start.elapsed().as_secs_f64() * fps as f64).floor() as u64) + 1;
+                if let Some(last) = last_nv12.as_deref() {
+                    let max_duplicates = (fps as u64 * 2).max(1);
+                    let mut duplicates = 0u64;
+                    while encoded_total + 1 < target && duplicates < max_duplicates {
+                        if let Err(e) = encode_nv12(enc, writer_ref, last) {
+                            error = Some(e);
+                            break;
+                        }
+                        encoded_total += 1;
+                        duplicates += 1;
+                    }
+                }
+                if error.is_some() {
+                    continue;
+                }
+                if let Err(e) = encode_nv12(enc, writer_ref, &nv12) {
                     error = Some(e);
                     continue;
                 }
-                if let Some(e) = sink.error {
-                    error = Some(e);
-                    continue;
-                }
+                encoded_total += 1;
+                last_nv12 = Some(nv12.clone());
                 frames += 1;
             }
         }

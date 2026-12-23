@@ -4,7 +4,7 @@
 //! libraries stay in the user's private stock directory and are never
 //! packaged or committed.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,7 +134,7 @@ pub fn bst_available() -> (bool, String) {
     if !shims.join("liblog.so").is_file() {
         return (false, format!("兼容 shim 未准备：{}", shims.display()));
     }
-    (true, "BST AI 场景、单摄虚化、原厂滤镜已接线（仅拍照滤镜/虚化）".into())
+    (true, "BST AI 场景、单摄虚化、原厂滤镜已接线（预览/拍照/录像）".into())
 }
 
 pub fn bst_scene_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, String> {
@@ -372,6 +372,339 @@ pub fn process_photo_stock(
         outcome.errors.push(error);
     }
     outcome
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveEffects {
+    pub stock_filter: Option<u32>,
+    pub filter_strength: u32,
+    pub bokeh: bool,
+}
+
+impl LiveEffects {
+    pub fn active(&self) -> bool {
+        self.stock_filter.is_some() || self.bokeh
+    }
+}
+
+struct BstWorker {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for BstWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl BstWorker {
+    fn spawn(mode: &str, args: &[String], extra_env: &[(&str, &str)]) -> Result<Self, String> {
+        let (ok, note) = bst_available();
+        if !ok {
+            return Err(note);
+        }
+        let helper = bst_helper_path().ok_or_else(|| "duxcamera-bst helper 未安装".to_string())?;
+        let root = StockDetector::root();
+        let libs = StockDetector::libs_dir(&root);
+        let shims = StockDetector::shims_dir(&root);
+        let assets = bst_assets_dir();
+        let library_path = format!(
+            "{}:{}{}",
+            shims.display(),
+            libs.display(),
+            std::env::var("LD_LIBRARY_PATH")
+                .map(|v| format!(":{v}"))
+                .unwrap_or_default()
+        );
+        let preload = format!("{}/liblog.so:/usr/lib/libm.so.6", shims.display());
+        let mut command = Command::new(&helper);
+        command
+            .arg(mode)
+            .arg("--lib-dir")
+            .arg(&libs)
+            .arg("--assets-dir")
+            .arg(&assets)
+            .args(args)
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("LD_PRELOAD", preload)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("spawn {} {mode}: {e}", helper.display()))?;
+        let stdin = child.stdin.take().ok_or("BST helper stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("BST helper stdout unavailable")?;
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("BST helper ready read: {e}"))?;
+        let ready: Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("BST helper ready json: {e} ({line:?})"))?;
+        if ready.get("ready").and_then(Value::as_bool) != Some(true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("BST helper {mode} 初始化失败: {line}"));
+        }
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn filter_frame(
+        &mut self,
+        nv12: &mut [u8],
+        width: u32,
+        height: u32,
+        filter_no: u32,
+        strength: u32,
+    ) -> Result<bool, String> {
+        let mut header = [0u8; 16];
+        header[0..4].copy_from_slice(&width.to_le_bytes());
+        header[4..8].copy_from_slice(&height.to_le_bytes());
+        header[8..12].copy_from_slice(&filter_no.to_le_bytes());
+        header[12..16].copy_from_slice(&strength.to_le_bytes());
+        self.stdin
+            .write_all(&header)
+            .and_then(|_| self.stdin.write_all(nv12))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("BST filter write: {e}"))?;
+        let mut response = [0u8; 8];
+        self.stdout
+            .read_exact(&mut response)
+            .map_err(|e| format!("BST filter response: {e}"))?;
+        let ret = i32::from_le_bytes(response[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(response[4..8].try_into().unwrap()) as usize;
+        if ret == 0 {
+            if len != nv12.len() {
+                return Err(format!(
+                    "BST filter response length {len} != {}",
+                    nv12.len()
+                ));
+            }
+            self.stdout
+                .read_exact(nv12)
+                .map_err(|e| format!("BST filter output: {e}"))?;
+            Ok(true)
+        } else {
+            if len > 0 {
+                let mut discard = vec![0u8; len];
+                let _ = self.stdout.read_exact(&mut discard);
+            }
+            Ok(false)
+        }
+    }
+
+    fn bokeh_frame(
+        &mut self,
+        nv12: &mut [u8],
+        width: u32,
+        height: u32,
+        blur: u32,
+        rotation: u32,
+    ) -> Result<bool, String> {
+        let mut header = [0u8; 16];
+        header[0..4].copy_from_slice(&width.to_le_bytes());
+        header[4..8].copy_from_slice(&height.to_le_bytes());
+        header[8..12].copy_from_slice(&blur.to_le_bytes());
+        header[12..16].copy_from_slice(&rotation.to_le_bytes());
+        self.stdin
+            .write_all(&header)
+            .and_then(|_| self.stdin.write_all(nv12))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("BST bokeh write: {e}"))?;
+        let mut response = [0u8; 12];
+        self.stdout
+            .read_exact(&mut response)
+            .map_err(|e| format!("BST bokeh response: {e}"))?;
+        let ret = i32::from_le_bytes(response[0..4].try_into().unwrap());
+        let faces = i32::from_le_bytes(response[4..8].try_into().unwrap());
+        let len = u32::from_le_bytes(response[8..12].try_into().unwrap()) as usize;
+        if ret == 0 && faces > 0 {
+            if len != nv12.len() {
+                return Err(format!(
+                    "BST bokeh response length {len} != {}",
+                    nv12.len()
+                ));
+            }
+            self.stdout
+                .read_exact(nv12)
+                .map_err(|e| format!("BST bokeh output: {e}"))?;
+            Ok(true)
+        } else {
+            if len > 0 {
+                let mut discard = vec![0u8; len];
+                let _ = self.stdout.read_exact(&mut discard);
+            }
+            if ret == -100 || ret == 0 {
+                Ok(false)
+            } else {
+                Err(format!("BST bokeh ret={ret} faces={faces}"))
+            }
+        }
+    }
+}
+
+pub struct LiveStockProcessor {
+    filter: Option<BstWorker>,
+    bokeh: Option<BstWorker>,
+    filter_error: Option<String>,
+    bokeh_error: Option<String>,
+}
+
+impl Default for LiveStockProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveStockProcessor {
+    pub fn new() -> Self {
+        Self {
+            filter: None,
+            bokeh: None,
+            filter_error: None,
+            bokeh_error: None,
+        }
+    }
+
+    pub fn apply_bgra(
+        &mut self,
+        width: usize,
+        height: usize,
+        bgra: &mut [u8],
+        effects: &LiveEffects,
+    ) -> bool {
+        let filter_no = effects.stock_filter.map(|value| value.min(7));
+        let strength = effects.filter_strength.clamp(1, 100);
+        if filter_no.is_none() {
+            self.filter = None;
+            self.filter_error = None;
+        }
+        if !effects.bokeh {
+            self.bokeh = None;
+            self.bokeh_error = None;
+        }
+        if filter_no.is_none() && !effects.bokeh {
+            return false;
+        }
+        if width < 2
+            || height < 2
+            || width & 1 != 0
+            || height & 1 != 0
+            || bgra.len() < width * height * 4
+        {
+            return false;
+        }
+        let (w, h, mut nv12) = crate::nv12::bgra_to_nv12(bgra, width, height);
+        if w != width || h != height {
+            return false;
+        }
+        let mut changed = false;
+        if effects.bokeh {
+            if self.bokeh.is_none() && self.bokeh_error.is_none() {
+                let args = vec![
+                    "--frame-type".into(),
+                    "1".into(),
+                    "--camera-id".into(),
+                    "0".into(),
+                    "--face-cascade".into(),
+                    bst_assets_dir()
+                        .join("face.xml")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "--init-entries".into(),
+                    "safe".into(),
+                ];
+                match BstWorker::spawn("serve-bokeh", &args, &[]) {
+                    Ok(worker) => self.bokeh = Some(worker),
+                    Err(error) => {
+                        eprintln!("duxcamera live bokeh unavailable: {error}");
+                        self.bokeh_error = Some(error);
+                    }
+                }
+            }
+            let mut failure = None;
+            if let Some(worker) = self.bokeh.as_mut() {
+                match worker.bokeh_frame(&mut nv12, width as u32, height as u32, 50, 0) {
+                    Ok(applied) => {
+                        if applied {
+                            changed = true;
+                        }
+                    }
+                    Err(error) => failure = Some(error),
+                }
+            }
+            if let Some(error) = failure {
+                eprintln!("duxcamera live bokeh: {error}");
+                self.bokeh = None;
+                self.bokeh_error = Some(error);
+            }
+        }
+        if let Some(filter_no) = filter_no {
+            if self.filter.is_none() && self.filter_error.is_none() {
+                let args = vec![
+                    "--frame-type".into(),
+                    "0".into(),
+                    "--camera-id".into(),
+                    "0".into(),
+                    "--sensor-id".into(),
+                    "0".into(),
+                    "--arg".into(),
+                    "0".into(),
+                ];
+                match BstWorker::spawn(
+                    "serve-filter",
+                    &args,
+                    &[("DUXCAMERA_BST_NO_OMP", "1")],
+                ) {
+                    Ok(worker) => self.filter = Some(worker),
+                    Err(error) => {
+                        eprintln!("duxcamera live filter unavailable: {error}");
+                        self.filter_error = Some(error);
+                    }
+                }
+            }
+            let mut failure = None;
+            if let Some(worker) = self.filter.as_mut() {
+                match worker.filter_frame(
+                    &mut nv12,
+                    width as u32,
+                    height as u32,
+                    filter_no,
+                    strength,
+                ) {
+                    Ok(applied) => {
+                        if applied {
+                            changed = true;
+                        }
+                    }
+                    Err(error) => failure = Some(error),
+                }
+            }
+            if let Some(error) = failure {
+                eprintln!("duxcamera live filter: {error}");
+                self.filter = None;
+                self.filter_error = Some(error);
+            }
+        }
+        if changed {
+            let out = crate::nv12::nv12_to_bgra(&nv12, width, height);
+            if out.len() == bgra.len() {
+                bgra.copy_from_slice(&out);
+            }
+        }
+        changed
+    }
 }
 
 struct Helper {

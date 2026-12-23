@@ -13,9 +13,14 @@
 //!   duxcamera-bst filter --lib-dir DIR --assets-dir DIR --width W --height H \
 //!       --input in.nv12 --output out.nv12 [--frame-type 1] [--filter-no N] \
 //!       [--strength 10]
+//!   duxcamera-bst serve-filter --lib-dir DIR --assets-dir DIR [--frame-type 0]
+//!   duxcamera-bst serve-bokeh --lib-dir DIR --assets-dir DIR
+//!       [--frame-type 1] [--face-cascade assets/face.xml] [--init-entries safe]
 
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 
 #[path = "../face_haar.rs"]
@@ -544,6 +549,303 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..])? {
+            0 if read == 0 => return Ok(false),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated helper request",
+                ))
+            }
+            n => read += n,
+        }
+    }
+    Ok(true)
+}
+
+fn u32_le_at(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+}
+
+fn run_serve_filter(args: &Args, mut stdout: File) -> Result<(), String> {
+    let lib_dir = PathBuf::from(required(args, "lib-dir")?);
+    let assets_dir = PathBuf::from(required(args, "assets-dir")?);
+    let run_mode = optional_i32(args, "frame-type", 0);
+    let mode = optional_i32(args, "camera-id", 0);
+    let sensor = optional_i32(args, "sensor-id", 0);
+    let arg = optional_i32(args, "arg", 0);
+    let lib = lib_dir.join("libBSTFilter.so");
+    let handle = open_library(&lib)?;
+    let init: FilterInit = unsafe { std::mem::transmute(load_symbol(handle, "bstFilterInit")?) };
+    let uninit: FilterUninit =
+        unsafe { std::mem::transmute(load_symbol(handle, "bstFilterUnInit")?) };
+    let process: FilterProcess =
+        unsafe { std::mem::transmute(load_symbol(handle, "bstProcessFilter")?) };
+    let config = assets_dir.join("bst/filter/bst_filter_config.cfg");
+    let config_c = cstring(&config)?;
+    let mut rest = [0u8; 32];
+    rest[10..12].copy_from_slice(&(arg as u16).to_le_bytes());
+    let mut cfg = FilterInitCfg {
+        path: config_c.as_ptr(),
+        rest,
+    };
+    let mut instance: *mut c_void = std::ptr::null_mut();
+    let init_ret = unsafe { init(run_mode, &mut cfg, mode, sensor, &mut instance) };
+    if init_ret != 0 || instance.is_null() {
+        return Err(format!("bstFilterInit failed: {init_ret}"));
+    }
+    if std::env::var_os("DUXCAMERA_BST_NO_OMP").is_some() {
+        let _ = patch_gomp_parallel(handle);
+    }
+    stdout
+        .write_all(b"{\"ready\":true,\"mode\":\"filter\",\"handle\":true}\n")
+        .and_then(|_| stdout.flush())
+        .map_err(|e| format!("write ready: {e}"))?;
+    let mut stdin = io::stdin().lock();
+    let result = (|| -> Result<(), String> {
+        loop {
+            let mut header = [0u8; 16];
+            if !read_exact_or_eof(&mut stdin, &mut header)
+                .map_err(|e| format!("read header: {e}"))?
+            {
+                break;
+            }
+            let width = u32_le_at(&header, 0) as usize;
+            let height = u32_le_at(&header, 4) as usize;
+            let filter_no = u32_le_at(&header, 8);
+            let strength = u32_le_at(&header, 12);
+            if width == 0 || height == 0 || width > 8192 || height > 4096 {
+                return Err(format!("bad frame size {width}x{height}"));
+            }
+            let frame_len = width * height * 3 / 2;
+            let mut input = vec![0u8; frame_len];
+            read_exact_or_eof(&mut stdin, &mut input)
+                .map_err(|e| format!("read frame: {e}"))?;
+            let mut output = vec![0u8; frame_len];
+            let y_size = width * height;
+            let mut input_image = FilterImage {
+                field0: 1,
+                width: width as u32,
+                height: height as u32,
+                pad0: 0,
+                y: input.as_mut_ptr(),
+                uv: unsafe { input.as_mut_ptr().add(y_size) },
+                pad1: [0; 0x10],
+                stride: width as u32,
+                pad2: width as u32,
+                pad3: 0,
+                format: 0,
+                pad4: [0; 0x0c],
+                strength,
+                filter_no,
+                extra: [0; 0x80],
+            };
+            let mut output_image = FilterImage {
+                field0: 0,
+                width: width as u32,
+                height: height as u32,
+                pad0: 0,
+                y: output.as_mut_ptr(),
+                uv: unsafe { output.as_mut_ptr().add(y_size) },
+                pad1: [0; 0x10],
+                stride: width as u32,
+                pad2: width as u32,
+                pad3: 0,
+                format: 0,
+                pad4: [0; 0x0c],
+                strength,
+                filter_no,
+                extra: [0; 0x80],
+            };
+            let ret = unsafe {
+                process(
+                    run_mode,
+                    instance,
+                    &mut input_image as *mut FilterImage,
+                    &mut output_image as *mut FilterImage,
+                )
+            };
+            let len = if ret == 0 { frame_len as u32 } else { 0 };
+            let mut response = [0u8; 8];
+            response[0..4].copy_from_slice(&ret.to_le_bytes());
+            response[4..8].copy_from_slice(&len.to_le_bytes());
+            stdout
+                .write_all(&response)
+                .and_then(|_| {
+                    if ret == 0 {
+                        stdout.write_all(&output)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| stdout.flush())
+                .map_err(|e| format!("write response: {e}"))?;
+        }
+        Ok(())
+    })();
+    unsafe { uninit(run_mode, instance) };
+    result
+}
+
+fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
+    let lib_dir = PathBuf::from(required(args, "lib-dir")?);
+    let assets_dir = PathBuf::from(required(args, "assets-dir")?);
+    let frame_type = optional_i32(args, "frame-type", 1);
+    let camera_id = optional_i32(args, "camera-id", 0);
+    let cascade_path = args
+        .map
+        .get("face-cascade")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| assets_dir.join("face.xml"));
+    let cascade = face_haar::Cascade::load(&cascade_path)?;
+    let core_path = lib_dir.join("libBSTSingleAIBokeh.so");
+    let core_handle = open_library(&core_path)?;
+    if let Some(spec) = args.map.get("init-entries") {
+        run_init_entries(&core_path, core_handle, spec)?;
+    }
+    let lib = lib_dir.join("libbst_singlebokeh.so");
+    let handle = open_library(&lib)?;
+    let ctor: BokehCtor =
+        unsafe { std::mem::transmute(load_symbol(handle, "_ZN4lcaf14BstSingleBokehC1Ev")?) };
+    let init: BokehInit = unsafe {
+        std::mem::transmute(load_symbol(
+            handle,
+            "_ZN4lcaf14BstSingleBokeh4initEiPKcS2_hi",
+        )?)
+    };
+    let set_param: BokehSetParam = unsafe {
+        std::mem::transmute(load_symbol(
+            handle,
+            "_ZN4lcaf14BstSingleBokeh8setParamEiiiPii",
+        )?)
+    };
+    let process: BokehProcess = unsafe {
+        std::mem::transmute(load_symbol(
+            handle,
+            "_ZN4lcaf14BstSingleBokeh9doProcessENS_16YUVFrameMetadataEhiiiiii",
+        )?)
+    };
+    let mut object = [0u64; 2];
+    let self_ptr = object.as_mut_ptr().cast::<c_void>();
+    unsafe { ctor(self_ptr) };
+    let model_name = if frame_type == 1 {
+        "bstsinglebokeh/BSTAI_still"
+    } else {
+        "bstsinglebokeh/BSTAI_preview"
+    };
+    let model = assets_dir.join(model_name);
+    let config = assets_dir.join("bstsinglebokeh/bst_aibokeh.cfg");
+    let model_c = cstring(&model)?;
+    let config_c = cstring(&config)?;
+    let init_ret = unsafe {
+        init(
+            self_ptr,
+            frame_type,
+            config_c.as_ptr(),
+            model_c.as_ptr(),
+            0,
+            camera_id,
+        )
+    };
+    if init_ret != 0 {
+        return Err(format!("BstSingleBokeh::init failed: {init_ret}"));
+    }
+    let ready = format!(
+        "{{\"ready\":true,\"mode\":\"bokeh\",\"frame_type\":{frame_type}}}\n"
+    );
+    stdout
+        .write_all(ready.as_bytes())
+        .and_then(|_| stdout.flush())
+        .map_err(|e| format!("write ready: {e}"))?;
+    let mut stdin = io::stdin().lock();
+    let result = (|| -> Result<(), String> {
+        loop {
+            let mut header = [0u8; 16];
+            if !read_exact_or_eof(&mut stdin, &mut header)
+                .map_err(|e| format!("read header: {e}"))?
+            {
+                break;
+            }
+            let width = u32_le_at(&header, 0) as usize;
+            let height = u32_le_at(&header, 4) as usize;
+            let blur = u32_le_at(&header, 8) as i32;
+            let rotation = u32_le_at(&header, 12) as i32;
+            if width == 0 || height == 0 || width > 8192 || height > 4096 {
+                return Err(format!("bad frame size {width}x{height}"));
+            }
+            let frame_len = width * height * 3 / 2;
+            let mut frame = vec![0u8; frame_len];
+            read_exact_or_eof(&mut stdin, &mut frame)
+                .map_err(|e| format!("read frame: {e}"))?;
+            let faces = face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+            let mut face_rects: Vec<c_int> = Vec::new();
+            for face in faces.iter().take(8) {
+                face_rects.extend_from_slice(&[face.x, face.y, face.w, face.h]);
+            }
+            let face_num = (face_rects.len() / 4) as c_int;
+            let (ret, out_len) = if face_num == 0 {
+                (-100, 0u32)
+            } else {
+                let y_ptr = frame.as_mut_ptr();
+                let u_ptr = unsafe { y_ptr.add(width * height) };
+                let metadata = YuvFrameMetadata {
+                    y: y_ptr,
+                    u: u_ptr,
+                    pad0: 0,
+                    width: width as u32,
+                    height: height as u32,
+                    stride: width as u32,
+                    tail: [0; 24],
+                };
+                let _ = unsafe {
+                    set_param(
+                        self_ptr,
+                        blur,
+                        rotation,
+                        frame_type,
+                        face_rects.as_ptr(),
+                        face_num,
+                    )
+                };
+                let ret = unsafe {
+                    process(
+                        self_ptr,
+                        &metadata,
+                        0,
+                        0,
+                        0,
+                        frame_type,
+                        face_num,
+                        blur,
+                        camera_id,
+                    )
+                };
+                (ret, if ret == 0 { frame_len as u32 } else { 0 })
+            };
+            let mut response = [0u8; 12];
+            response[0..4].copy_from_slice(&ret.to_le_bytes());
+            response[4..8].copy_from_slice(&face_num.to_le_bytes());
+            response[8..12].copy_from_slice(&out_len.to_le_bytes());
+            stdout
+                .write_all(&response)
+                .and_then(|_| {
+                    if out_len > 0 {
+                        stdout.write_all(&frame)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|_| stdout.flush())
+                .map_err(|e| format!("write response: {e}"))?;
+        }
+        Ok(())
+    })();
+    result
+}
+
 fn run_filter(args: &Args) -> Result<(), String> {
     let lib_dir = PathBuf::from(required(args, "lib-dir")?);
     let assets_dir = PathBuf::from(required(args, "assets-dir")?);
@@ -753,13 +1055,33 @@ fn main() {
             flush_and_exit(2);
         }
     };
+    // Reserve a private protocol fd before loading stock libraries: their
+    // C/C++ logging or printf must never corrupt the binary frame protocol.
+    let mut serve_proto: Option<File> = None;
+    if args.mode.starts_with("serve-") {
+        let fd = unsafe { libc::dup(1) };
+        if fd < 0 {
+            eprintln!("duxcamera-bst: dup stdout: {}", io::Error::last_os_error());
+            flush_and_exit(1);
+        }
+        unsafe {
+            libc::dup2(2, 1);
+        }
+        serve_proto = Some(unsafe { File::from_raw_fd(fd) });
+    }
     let result = match args.mode.as_str() {
         "bokeh" => run_bokeh(&args),
         "scene" => run_scene(&args),
         "filter" => run_filter(&args),
+        "serve-filter" => run_serve_filter(&args, serve_proto.take().expect("serve protocol fd")),
+        "serve-bokeh" => run_serve_bokeh(&args, serve_proto.take().expect("serve protocol fd")),
         other => Err(format!("unknown mode {other}")),
     };
     if let Err(error) = result {
+        if args.mode.starts_with("serve-") {
+            eprintln!("duxcamera-bst: {error}");
+            flush_and_exit(1);
+        }
         println!("{{\"ok\":false,\"error\":{}}}", json_escape(&error));
         flush_and_exit(1);
     }

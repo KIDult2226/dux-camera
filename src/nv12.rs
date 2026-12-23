@@ -49,6 +49,45 @@ pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize,
     (width, height, out)
 }
 
+/// NV12 (BT.709 limited range) -> BGRA8888, matching `bgra_to_nv12`.
+/// Odd source dimensions are cropped to even; output stride is `width`.
+pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w == 0 || even_h == 0 {
+        return out;
+    }
+    let y_len = even_w * even_h;
+    let uv_len = y_len / 2;
+    if nv12.len() < y_len + uv_len {
+        return out;
+    }
+    let (y_plane, uv_plane) = nv12.split_at(y_len);
+    let uv_stride = even_w;
+    for y in 0..even_h {
+        let yrow = &y_plane[y * even_w..y * even_w + even_w];
+        let uvrow = &uv_plane[(y / 2) * uv_stride..(y / 2) * uv_stride + uv_stride];
+        let orow = y * width * 4;
+        for x in 0..even_w {
+            let c = yrow[x] as i32 - 16;
+            let d = uvrow[(x & !1)] as i32 - 128;
+            let e = uvrow[(x & !1) + 1] as i32 - 128;
+            let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+            let o = orow + x * 4;
+            out[o] = b;
+            out[o + 1] = g;
+            out[o + 2] = r;
+        }
+    }
+    out
+}
+
 #[inline]
 fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
@@ -87,5 +126,31 @@ mod tests {
         let (w, h, nv12) = bgra_to_nv12(&vec![0u8; 5 * 3 * 4], 5, 3);
         assert_eq!((w, h), (4, 2));
         assert_eq!(nv12.len(), 4 * 2 * 3 / 2);
+    }
+
+    #[test]
+    fn nv12_bgra_roundtrip_preserves_color() {
+        let width = 8;
+        let height = 4;
+        let mut bgra = vec![0u8; width * height * 4];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            let x = i % width;
+            let y = i / width;
+            let bx = x / 2;
+            let by = y / 2;
+            px[0] = (bx * 27) as u8;
+            px[1] = (by * 63) as u8;
+            px[2] = ((bx + by) * 19) as u8;
+            px[3] = 255;
+        }
+        let (_, _, nv12) = bgra_to_nv12(&bgra, width, height);
+        let back = nv12_to_bgra(&nv12, width, height);
+        assert_eq!(back.len(), bgra.len());
+        for (a, b) in bgra.chunks_exact(4).zip(back.chunks_exact(4)) {
+            assert!((a[0] as i32 - b[0] as i32).abs() <= 2);
+            assert!((a[1] as i32 - b[1] as i32).abs() <= 2);
+            assert!((a[2] as i32 - b[2] as i32).abs() <= 2);
+            assert_eq!(b[3], 255);
+        }
     }
 }
