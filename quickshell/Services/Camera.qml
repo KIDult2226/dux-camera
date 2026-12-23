@@ -96,6 +96,10 @@ Singleton {
                 root.opening = false;
                 root.errorMessage = "";
                 hdrFirstTimer.restart();
+                if (root.mode === "night")
+                    root.sendControlsRaw(false, 0.8, 0, 0, 0);
+                else if (root.mode === "pro")
+                    root.sendControls();
             }
         });
         Backend.subscribe("camera.opened", data => {
