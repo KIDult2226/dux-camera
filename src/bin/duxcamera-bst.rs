@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "../face_haar.rs"]
 mod face_haar;
+#[path = "../fast_bokeh.rs"]
+mod fast_bokeh;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_GLOBAL: c_int = 0x100;
@@ -527,7 +529,7 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
                 self_ptr,
                 &metadata,
                 0,
-                camera_id,
+                0,
                 0,
                 frame_type,
                 face_num,
@@ -694,171 +696,8 @@ fn run_serve_filter(args: &Args, mut stdout: File) -> Result<(), String> {
     result
 }
 
-fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
-    let lib_dir = PathBuf::from(required(args, "lib-dir")?);
-    let assets_dir = PathBuf::from(required(args, "assets-dir")?);
-    let frame_type = optional_i32(args, "frame-type", 1);
-    let camera_id = optional_i32(args, "camera-id", 0);
-    let is_tex = optional_i32(args, "is-tex", 0) != 0;
-    let cascade_path = args
-        .map
-        .get("face-cascade")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| assets_dir.join("face.xml"));
-    let cascade = face_haar::Cascade::load(&cascade_path)?;
-    let core_path = lib_dir.join("libBSTSingleAIBokeh.so");
-    let core_handle = open_library(&core_path)?;
-    if let Some(spec) = args.map.get("init-entries") {
-        run_init_entries(&core_path, core_handle, spec)?;
-    }
-    let lib = lib_dir.join("libbst_singlebokeh.so");
-    let handle = open_library(&lib)?;
-    let ctor: BokehCtor =
-        unsafe { std::mem::transmute(load_symbol(handle, "_ZN4lcaf14BstSingleBokehC1Ev")?) };
-    let init: BokehInit = unsafe {
-        std::mem::transmute(load_symbol(
-            handle,
-            "_ZN4lcaf14BstSingleBokeh4initEiPKcS2_hi",
-        )?)
-    };
-    let set_param: BokehSetParam = unsafe {
-        std::mem::transmute(load_symbol(
-            handle,
-            "_ZN4lcaf14BstSingleBokeh8setParamEiiiPii",
-        )?)
-    };
-    let process: BokehProcess = unsafe {
-        std::mem::transmute(load_symbol(
-            handle,
-            "_ZN4lcaf14BstSingleBokeh9doProcessENS_16YUVFrameMetadataEhiiiiii",
-        )?)
-    };
-    let mut object = [0u64; 2];
-    let self_ptr = object.as_mut_ptr().cast::<c_void>();
-    unsafe { ctor(self_ptr) };
-    let model_name = if frame_type == 1 {
-        "bstsinglebokeh/BSTAI_still"
-    } else {
-        "bstsinglebokeh/BSTAI_preview"
-    };
-    let model = assets_dir.join(model_name);
-    let config = assets_dir.join("bstsinglebokeh/bst_aibokeh.cfg");
-    let model_c = cstring(&model)?;
-    let config_c = cstring(&config)?;
-    let init_ret = unsafe {
-        init(
-            self_ptr,
-            frame_type,
-            config_c.as_ptr(),
-            model_c.as_ptr(),
-            is_tex as u16,
-            camera_id,
-        )
-    };
-    if init_ret != 0 {
-        return Err(format!("BstSingleBokeh::init failed: {init_ret}"));
-    }
-    let ready = format!(
-        "{{\"ready\":true,\"mode\":\"bokeh\",\"frame_type\":{frame_type}}}\n"
-    );
-    stdout
-        .write_all(ready.as_bytes())
-        .and_then(|_| stdout.flush())
-        .map_err(|e| format!("write ready: {e}"))?;
-    let mut stdin = io::stdin().lock();
-    let mut cached_faces: Vec<face_haar::FaceBox> = Vec::new();
-    let mut frame_no: u64 = 0;
-    let result = (|| -> Result<(), String> {
-        loop {
-            let mut header = [0u8; 16];
-            if !read_exact_or_eof(&mut stdin, &mut header)
-                .map_err(|e| format!("read header: {e}"))?
-            {
-                break;
-            }
-            let width = u32_le_at(&header, 0) as usize;
-            let height = u32_le_at(&header, 4) as usize;
-            let blur = u32_le_at(&header, 8) as i32;
-            let rotation = u32_le_at(&header, 12) as i32;
-            if width == 0 || height == 0 || width > 8192 || height > 4096 {
-                return Err(format!("bad frame size {width}x{height}"));
-            }
-            let frame_len = width * height * 3 / 2;
-            let mut frame = vec![0u8; frame_len];
-            read_exact_or_eof(&mut stdin, &mut frame)
-                .map_err(|e| format!("read frame: {e}"))?;
-            // Haar face search dominates live bokeh cost in face-less
-            // scenes. Reuse the detected boxes for three frames; the
-            // expensive core pass still runs on every current frame when a
-            // face is present.
-            if frame_no % 3 == 0 {
-                cached_faces =
-                    face_haar::detect_y(&cascade, &frame[..width * height], width, height);
-            }
-            frame_no += 1;
-            let mut face_rects: Vec<c_int> = Vec::new();
-            for face in cached_faces.iter().take(8) {
-                face_rects.extend_from_slice(&[face.x, face.y, face.w, face.h]);
-            }
-            let face_num = (face_rects.len() / 4) as c_int;
-            let (ret, out_len) = if face_num == 0 {
-                (-100, 0u32)
-            } else {
-                let y_ptr = frame.as_mut_ptr();
-                let u_ptr = unsafe { y_ptr.add(width * height) };
-                let metadata = YuvFrameMetadata {
-                    y: y_ptr,
-                    u: u_ptr,
-                    pad0: 0,
-                    width: width as u32,
-                    height: height as u32,
-                    stride: width as u32,
-                    tail: [0; 24],
-                };
-                let _ = unsafe {
-                    set_param(
-                        self_ptr,
-                        blur,
-                        rotation,
-                        frame_type,
-                        face_rects.as_ptr(),
-                        face_num,
-                    )
-                };
-                let ret = unsafe {
-                    process(
-                        self_ptr,
-                        &metadata,
-                        0,
-                        0,
-                        0,
-                        frame_type,
-                        face_num,
-                        blur,
-                        camera_id,
-                    )
-                };
-                (ret, if ret == 0 { frame_len as u32 } else { 0 })
-            };
-            let mut response = [0u8; 12];
-            response[0..4].copy_from_slice(&ret.to_le_bytes());
-            response[4..8].copy_from_slice(&face_num.to_le_bytes());
-            response[8..12].copy_from_slice(&out_len.to_le_bytes());
-            stdout
-                .write_all(&response)
-                .and_then(|_| {
-                    if out_len > 0 {
-                        stdout.write_all(&frame)
-                    } else {
-                        Ok(())
-                    }
-                })
-                .and_then(|_| stdout.flush())
-                .map_err(|e| format!("write response: {e}"))?;
-        }
-        Ok(())
-    })();
-    result
+fn run_serve_bokeh(args: &Args, stdout: File) -> Result<(), String> {
+    fast_bokeh::serve(args, stdout)
 }
 
 fn run_filter(args: &Args) -> Result<(), String> {

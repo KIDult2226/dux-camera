@@ -81,10 +81,16 @@ feeds the current 800x600 preview frame; verified on Y900 (init=0, process=0,
   protocol fd and redirects stock-library stdout logs to stderr so library
   `printf` output cannot desync the binary protocol.
   - Filter worker: ~4–5 ms per 600x800/800x600 frame.
-  - Bokeh worker: no-face ~10 ms; with a detected face ~125–155 ms (still model).
-    The stock `BSTAI_preview` model returns -9 on the CPU render path in this
-    helper, so live preview/video intentionally uses the working `BSTAI_still`
-    model at preview resolution.
+  - Bokeh worker (live): stock Haar face boxes on a background thread plus a
+    bounded separable background blur (~10–13 ms/frame after the initial
+    detection) so preview/video stay at camera rate. Photo bokeh still uses
+    the stock `BSTAI_still` CPU model (~125–250 ms/frame).
+    The stock `BSTAI_preview` model returns -9 on the CPU render path; its
+    texture-preview path (`isTexPreview=true` plus GL input/output texture
+    IDs) requires a GLES context and the stock texture pipeline. A standalone
+    GLES 3.2 harness reached `BSTAIBokehPrepare` but crashed inside Mesa
+    gallium before producing output, so live preview intentionally uses the
+    bounded blur until that stock GPU path is re-verified.
   - Recorder timestamps: when effects lower the frame delivery rate, the
     recorder repeats the previous NV12 frame until the next camera frame
     reaches the wall-clock target at the requested fps, keeping MP4 duration

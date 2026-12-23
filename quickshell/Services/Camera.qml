@@ -55,8 +55,8 @@ Singleton {
     property real proWbCt: 5000
     property real zoom: 1.0
     property string mode: "photo"
-    property int recordingStartedAtMs: 0
-    property int recordingElapsedMs: 0
+    property double recordingStartedAtMs: 0
+    property double recordingElapsedMs: 0
     property bool focusRingVisible: false
     property real focusX: 0
     property real focusY: 0

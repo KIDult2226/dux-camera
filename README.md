@@ -12,6 +12,7 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **对焦反馈**：后端按 Braun `Opened.lens`（媒体图 `MEDIA_ENT_F_LENS` + `V4L2_CID_FOCUS_ABSOLUTE`）区分镜头。`lens:true`（如 OV13B10）时点击 ROI 把归一化坐标发给 Braun `Focus(x,y)` 对比度扫描，聚焦环持续显示「正在对焦扫描…」，Braun 无完成回包，12 s 未确认显示「对焦未确认 · 扫描超时」，绝不伪造锁定成功；发送失败显示「对焦失败」。`lens:false`（OV02B10/SC820ACS）返回 `fixed_focus:true`，显示 1.5 s 聚焦环与「定焦镜头 · 已锁定」说明。
 - **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜/原图对照）。相机列表每 2.5 s 刷新：有 `facing=back, role=main`（OV13B10）时自动优先选择，主摄晚到时从自动选中的副摄/前摄升级；手动切换后不再被刷新覆盖；OV02B10 显示为「后置副摄」或按 `role=ultrawide` 显示「后置超广角」，不冒充主摄。
 - **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 先做 3×3 可分离亮度降噪（`dx_denoise_bgra`，仅平滑亮度并保留 3/8 原始亮度细节，色度 R-Y/B-Y 不变，不跨边缘渗色），再应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润；默认 `natural` 不做全画面暖色/饱和度偏移，非皮肤像素保持不变，只有显式暖阳/清透滤镜才加全局 look。预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且无滤镜时不计算，「原图对照」开关同时停用美颜、降噪、虚化与原厂滤镜用于干净对照。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
+- **实时人像虚化**：预览/录像由 `serve-bokeh` 常驻 worker 用原厂 `face.xml` Haar 人脸框驱动快速分离式背景虚化（人脸框后台线程刷新，约 10–13 ms/帧），避免原厂 `BSTAI_still` CPU 模型 125–250 ms/帧阻塞 30 fps 预览与 Iris 录像；拍照仍由 `duxcamera-bst bokeh` 调用原厂 `BstSingleBokeh`（`BSTAI_still`）完整处理。
 - **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览相同的皮肤蒙版/柔化/美白/红润/滤镜公式处理（`native/beauty.c`，-O3 -ffast-math）；录像使用 live 管线的同一处理后帧，不再重复烘焙。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
 

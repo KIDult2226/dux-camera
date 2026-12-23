@@ -129,11 +129,16 @@ Item {
             NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
         }
 
+        readonly property bool videoThumb: {
+            const p = String(Camera.lastThumbPath).toLowerCase();
+            return p.endsWith(".mp4") || p.endsWith(".mkv") || p.endsWith(".mov");
+        }
         Image {
             id: thumbImg
             anchors.fill: parent
             anchors.margins: 2
-            source: Camera.lastThumbPath !== "" ? "file://" + Camera.lastThumbPath : ""
+            source: Camera.lastThumbPath !== "" && !gThumb.videoThumb
+                ? "file://" + Camera.lastThumbPath : ""
             fillMode: Image.PreserveAspectCrop
             sourceSize.width: 128
             sourceSize.height: 128
@@ -145,7 +150,7 @@ Item {
         DIcon {
             anchors.centerIn: parent
             visible: !thumbImg.visible
-            name: "photo_library"
+            name: gThumb.videoThumb ? "movie" : "photo_library"
             size: 22
             color: Theme.surfaceText
         }
