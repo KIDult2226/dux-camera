@@ -921,7 +921,13 @@ impl Broker {
                     dx_v4l2_writer_open(c_device.as_ptr(), out_w as c_int, out_h as c_int)
                 };
                 if opened >= 0 {
-                    let black = vec![16u8; out_w * out_h * 2];
+                    let mut black = vec![16u8; out_w * out_h * 2];
+                    for px in black.chunks_exact_mut(4) {
+                        px[0] = 16;
+                        px[1] = 128;
+                        px[2] = 16;
+                        px[3] = 128;
+                    }
                     let rc = unsafe {
                         dx_v4l2_writer_write(opened, black.as_ptr().cast(), black.len() as c_int)
                     };
@@ -1011,8 +1017,6 @@ impl Broker {
             };
             match reply {
                 Reply::Opened {
-                    width,
-                    height,
                     slots,
                     slot_bytes,
                     ..
@@ -1023,21 +1027,6 @@ impl Broker {
                     let length = slots as usize * slot_bytes as usize;
                     if let Ok(mapping) = Shared::open(frame_fd, length) {
                         shared = Some((mapping, slot_bytes as usize));
-                        src_w = width as usize;
-                        src_h = height as usize;
-                        let sw = src_w as f32;
-                        let sh = src_h as f32;
-                        let target_aspect = out_w as f32 / out_h as f32;
-                        let source_aspect = sw / sh;
-                        let (left, top, seen_x, seen_y) = if source_aspect > target_aspect {
-                            let seen = (sh * target_aspect) as usize;
-                            ((src_w - seen) / 2, 0, seen, src_h)
-                        } else {
-                            let seen = (sw / target_aspect) as usize;
-                            (0, (src_h - seen) / 2, src_w, seen)
-                        };
-                        cols = axis_samples(out_w, left, seen_x, src_w);
-                        rows = axis_samples(out_h, top, seen_y, src_h);
                         out_frame = vec![0u8; out_w * out_h * 2];
                     } else {
                         break;
@@ -1057,7 +1046,24 @@ impl Broker {
                         );
                         continue;
                     };
-                    let length = width as usize * height as usize * 4;
+                    let fw = width as usize;
+                    let fh = height as usize;
+                    if fw != src_w || fh != src_h || cols.is_empty() {
+                        src_w = fw;
+                        src_h = fh;
+                        let target_aspect = out_w as f32 / out_h as f32;
+                        let source_aspect = src_w as f32 / src_h as f32;
+                        let (left, top, seen_x, seen_y) = if source_aspect > target_aspect {
+                            let seen = (src_h as f32 * target_aspect) as usize;
+                            ((src_w - seen) / 2, 0, seen, src_h)
+                        } else {
+                            let seen = (src_w as f32 / target_aspect) as usize;
+                            (0, (src_h - seen) / 2, src_w, seen)
+                        };
+                        cols = axis_samples(out_w, left, seen_x, src_w);
+                        rows = axis_samples(out_h, top, seen_y, src_h);
+                    }
+                    let length = fw * fh * 4;
                     let pixel_bytes = if length <= *slot_bytes {
                         mapping
                             .read(slot as usize * slot_bytes, length)
