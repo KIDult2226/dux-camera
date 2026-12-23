@@ -35,15 +35,28 @@ Probed libraries:
 preloaded. Process exit must use `_exit` (or skip destructors), because
 skipped constructors leave destructor state invalid.
 
+## Wired: ArcSoft HDRD (2026-12-23)
+
+`src/bin/duxcamera-stock.rs` + `src/stock.rs` run `ARC_HDRD_Init/Process/Uninit`
+in an isolated helper process (LD_LIBRARY_PATH shims + LD_PRELOAD log shim, then
+`_exit` to skip broken destructors). The wrapper mirrors the stock JNI
+`HDRPreviewYuv` call: format `0x802` two-plane Y/UV (`width,height`), output
+`uint32_t out[2]` scores and a class int. Dux Camera's `algo.detect_hdr` IPC
+feeds the current 800x600 preview frame; verified on Y900 (init=0, process=0,
+~4 ms/frame, raw score returned).
+
+`duxcamera stock-prepare SRC_DIR` creates patched private copies in
+`~/.local/share/dux-camera/stock/libs`; package ships clean-room shims in
+`/usr/lib/dux-camera/stock-shims`.
+
 ## Not yet done
 
-- Wiring the exported entry points into Dux Camera. The C APIs still need
-  parameter structs/model paths reconstructed; JNI entry points need a Java VM
-  or a small C shim to call their underlying `lcaf` C++ classes with the
-  stock ABI. The stock libraries are proprietary and are not redistributed.
-- Constructors need to be replaced by equivalent initialization (or the
-  libraries run in an isolated helper process with bionic-compatible init),
-  not simply skipped permanently.
+- BST AI scene / single bokeh / filter and Meishe beauty: only direct-load
+  probed; JNI entry points still need their native object/context and asset
+  plumbing (or C++ ABI shims) reconstructed.
+- Constructors are still skipped for test copies; a proper bionic-compatible
+  init is needed only if a library's algorithm state requires static C++
+  constructors (ArcSoft HDRD works without them; see above).
 - The clean-room GPU beauty shader in `quickshell/Common/Shaders/beauty.frag`
   is the current preview implementation; it is independent of these binaries.
 

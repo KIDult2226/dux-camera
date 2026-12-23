@@ -1,6 +1,7 @@
 mod audio;
 mod beauty;
 mod backend;
+mod stock;
 mod braun_client;
 mod braun_proto;
 mod enc_sys;
@@ -41,6 +42,7 @@ fn main() {
         Some("backend") => cmd_backend(&args[2..]),
         Some("ipc") => cmd_ipc(&args[2..]),
         Some("list") => cmd_list(),
+        Some("stock-prepare") => cmd_stock_prepare(&args[2..]),
         Some("photo") => cmd_photo(&args[2..]),
         Some("record") => cmd_record(&args[2..]),
         Some("enc-test") => cmd_enc_test(&args[2..]),
@@ -67,6 +69,7 @@ fn usage() {
          \x20      duxcamera backend [--socket PATH]\n\
          \x20      duxcamera ipc [--socket PATH] METHOD [key=value ...]\n\
          \x20      duxcamera list\n\
+         \x20      duxcamera stock-prepare SRC_DIR [DEST_DIR]\n\
          \x20      duxcamera photo CAMERA OUTPUT.jpg\n\
          \x20      duxcamera record CAMERA OUTPUT.mp4 [--seconds N] [--codec h264|hevc]\n\
          \x20      duxcamera enc-test OUTPUT.h264 [--frames N]\n\
@@ -74,6 +77,23 @@ fn usage() {
          Hardware video encode uses the Iris V4L2 encoder (/dev/video16).\n\
          Camera frames and photos come from the installed Braun service."
     );
+}
+
+fn cmd_stock_prepare(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: duxcamera stock-prepare SRC_DIR [DEST_DIR]");
+        return 2;
+    }
+    match stock::prepare(&args[0], args.get(1).map(String::as_str)) {
+        Ok(result) => {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap_or_default());
+            0
+        }
+        Err(error) => {
+            eprintln!("duxcamera stock-prepare: {error}");
+            1
+        }
+    }
 }
 
 fn cmd_run(args: &[String]) -> i32 {
@@ -567,6 +587,7 @@ fn record_camera(
             "channels": a.channels,
             "frames": a.frames,
             "duration_ms": a.duration_ms,
+            "start_offset_ms": a.start_offset_ms,
         })),
         "audio_error": summary.audio_error,
         "beauty": summary.beauty_baked,

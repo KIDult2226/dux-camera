@@ -50,12 +50,14 @@ pub struct AudioSummary {
     pub channels: u16,
     pub frames: usize,
     pub duration_ms: u64,
+    pub start_offset_ms: u64,
 }
 
 struct AudioTrack {
     config: AudioConfig,
     data_start: u64,
     sizes: Vec<u32>,
+    start_offset_ms: u32,
 }
 
 pub struct Mp4Writer {
@@ -138,6 +140,7 @@ impl Mp4Writer {
         &mut self,
         config: AudioConfig,
         packets: &[Vec<u8>],
+        start_offset_ms: u32,
     ) -> Result<bool, String> {
         if self.finished {
             return Err("MP4 writer already finished".into());
@@ -170,6 +173,8 @@ impl Mp4Writer {
             config,
             data_start,
             sizes,
+            // Keep edit-list offset sane for odd capture stalls.
+            start_offset_ms: start_offset_ms.min(60_000),
         });
         Ok(true)
     }
@@ -304,6 +309,7 @@ impl Mp4Writer {
                 channels: track.config.channels,
                 frames,
                 duration_ms,
+                start_offset_ms: track.start_offset_ms as u64,
             }
         });
         self.finished = true;
@@ -333,8 +339,10 @@ impl Mp4Writer {
             .audio
             .as_ref()
             .map(|track| {
-                (track.sizes.len() as u64 * track.config.frame_samples as u64 * 1000
-                    / track.config.sample_rate as u64) as u32
+                let media = (track.sizes.len() as u64 * track.config.frame_samples as u64 * 1000
+                    / track.config.sample_rate as u64)
+                    .max(1);
+                (track.start_offset_ms as u64 + media).min(u32::MAX as u64) as u32
             })
             .unwrap_or(0);
         let movie_duration_ms = duration_ms.max(audio_duration_ms);
@@ -568,6 +576,9 @@ fn build_audio_trak(track: &AudioTrack, duration_ms: u32) -> Result<Vec<u8>, Str
     let media_duration = (frames as u64)
         .saturating_mul(track.config.frame_samples as u64)
         .min(u32::MAX as u64) as u32;
+    let edit_media_duration_ms = ((media_duration as u64 * 1000)
+        / track.config.sample_rate as u64)
+        .max(1) as u32;
     if track.data_start > u32::MAX as u64 {
         return Err("MP4 audio offset exceeds 32-bit stco".into());
     }
@@ -693,6 +704,23 @@ fn build_audio_trak(track: &AudioTrack, duration_ms: u32) -> Result<Vec<u8>, Str
     box_(&mut mdia, b"mdia", &mdia_payload);
     let mut trak_payload = Vec::new();
     trak_payload.extend_from_slice(&tkhd);
+    if track.start_offset_ms > 0 {
+        // Delay audio by the measured capture-start latency (movie timescale
+        // is 1 ms): empty edit, then the whole audio media.
+        let mut elst_payload = Vec::new();
+        elst_payload.extend_from_slice(&2u32.to_be_bytes());
+        elst_payload.extend_from_slice(&track.start_offset_ms.to_be_bytes());
+        elst_payload.extend_from_slice(&(-1i32).to_be_bytes());
+        elst_payload.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        elst_payload.extend_from_slice(&edit_media_duration_ms.to_be_bytes());
+        elst_payload.extend_from_slice(&0u32.to_be_bytes());
+        elst_payload.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        let mut elst = Vec::new();
+        full_box(&mut elst, b"elst", 0, 0, elst_payload);
+        let mut trak_edts = Vec::new();
+        box_(&mut trak_edts, b"edts", &elst);
+        trak_payload.extend_from_slice(&trak_edts);
+    }
     trak_payload.extend_from_slice(&mdia);
     let mut trak = Vec::new();
     box_(&mut trak, b"trak", &trak_payload);

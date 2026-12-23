@@ -23,6 +23,13 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **闭源算法库**：研究探测表明 ArcSoft、BST、Meishe 等 ARM64 原厂 `.so` 可在 glibc 下通过 ELF 版本改写 + bionic shim + 跳过静态构造函数加载；但 JNI/算法入口接线尚未集成到应用。详见 `docs/stock-algorithm-probe.md`。原厂 `.so` 与模型不随本仓库/包分发。
 - 本应用面向 Y900（aarch64）的 Braun 服务；其他机器无 `/dev/video16` 或 Braun 时只能查看 UI。
 
+
+## 原厂算法接线与专业控制
+
+- **ArcSoft HDRD**（`libarcsoft_hdr_detection.so` + `libmpbase.so`）：已通过 `src/stock.rs` + `src/bin/duxcamera-stock.rs` 接入 `algo.status` / `algo.detect_hdr` IPC，并在 QML 中显示原始分数/类别，可用于 HDR 场景提示。原厂库不随包分发；把固件 lib 目录传给 `duxcamera stock-prepare <SRC_DIR>`，它会在 `~/.local/share/dux-camera/stock/libs` 生成清除 Android ELF 版本引用并跳过静态构造的私有副本（shim 由包安装到 `/usr/lib/dux-camera/stock-shims`）。也可用 `DUXCAMERA_STOCK_DIR` 覆盖目录。BST AI 场景/单摄虚化、Meishe 美颜仍仅完成 direct-load 探测，未接线。
+- **专业/夜景**：需配套新版 `braun`（`2026.12.23.r16+`）的 `Controls` 协议扩展。`camera.controls` IPC 支持手动快门（微秒）、模拟增益、手动白平衡色温，以及自动 EV 补偿；专业模式面板提供手动开关、EV、快门、ISO、白平衡控制，夜景模式调用 `ev=+0.8` 让 Braun 自动曝光与其 16 帧包围合成变亮。旧版 Braun 会拒绝或忽略该扩展。
+- **录像分辨率**：Braun `PREVIEW_CELLS` 提升到 2048 后，前置 SC820ACS 预览/录像为 1632×1224@30fps（Iris 硬件 H.264/HEVC，2 秒 60 帧 0 丢帧实测），后置 OV02B10 仍为 800×600（2×2 cell 预览设计的上限；全传感器 1600×1200 预览需另写逐像素 demosaic shader）。
+
 ## 构建
 
 依赖：Rust ≤1.100（`cargo`）、Qt 6（Qt6Quick/Qt6Qml/Qt6Gui/Qt6Core，`moc`、`pkg-config`）、`libdux-qt-runtime.so.0` 运行时、`braun` 服务（实机运行）、`libpulse`/`libpulse-simple`、`libfdk-aac`、`libturbojpeg`。

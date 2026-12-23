@@ -31,6 +31,19 @@ Singleton {
     property string lastThumbPath: ""
     property var videoSummary: ({})
     property var algoStatus: ({})
+    property real hdrScore: 0
+    property real hdrScore2: 0
+    property int hdrClass: -1
+    property real hdrYMean: 0
+    property string hdrEngine: ""
+    property string hdrError: ""
+    property bool hdrBusy: false
+    property bool proManual: false
+    property real proEv: 0
+    property real proExposureMs: 10
+    property real proGain: 1
+    property bool proWbAuto: true
+    property real proWbCt: 5000
     property real zoom: 1.0
     property string mode: "photo"
     property int recordingStartedAtMs: 0
@@ -82,6 +95,7 @@ Singleton {
                 root.streaming = true;
                 root.opening = false;
                 root.errorMessage = "";
+                hdrFirstTimer.restart();
             }
         });
         Backend.subscribe("camera.opened", data => {
@@ -100,6 +114,7 @@ Singleton {
             root.previewWidth = 0;
             root.previewHeight = 0;
             root.photoBusy = false;
+            root.hdrError = "";
         });
         Backend.subscribe("camera.failed", data => {
             root.opening = false;
@@ -163,6 +178,25 @@ Singleton {
         Backend.call("algo.status", null, res => {
             if (!res.error)
                 root.algoStatus = res;
+        });
+    }
+
+    function detectHdr() {
+        if (!Backend.connected || !root.streaming || root.hdrBusy)
+            return;
+        root.hdrBusy = true;
+        Backend.call("algo.detect_hdr", null, res => {
+            root.hdrBusy = false;
+            if (res.error) {
+                root.hdrError = String(res.error);
+                return;
+            }
+            root.hdrError = "";
+            root.hdrScore = Number(res.score || 0);
+            root.hdrScore2 = Number(res.score2 || 0);
+            root.hdrClass = Number(res.class || 0);
+            root.hdrYMean = Number(res.y_mean || 0);
+            root.hdrEngine = String(res.engine || "arcsoft-hdrd");
         });
     }
 
@@ -254,10 +288,44 @@ Singleton {
             root.openCamera(id);
     }
 
+    function sendControlsRaw(manual, ev, exposureUs, gain, wbCt) {
+        if (!Backend.connected || !root.streaming)
+            return;
+        Backend.call("camera.controls", {
+            "manual": manual,
+            "ev": ev,
+            "exposure_us": exposureUs,
+            "gain": gain,
+            "wb_ct": wbCt
+        }, res => {
+            if (res.error) {
+                root.errorMessage = String(res.error);
+                root.toast(root.errorMessage);
+            }
+        });
+    }
+
+    function sendControls() {
+        root.sendControlsRaw(
+            root.proManual,
+            root.mode === "night" ? 0.8 : (root.mode === "pro" ? root.proEv : 0),
+            root.proManual ? root.proExposureMs * 1000 : 0,
+            root.proManual ? root.proGain : 0,
+            root.proWbAuto ? 0 : root.proWbCt
+        );
+    }
+
     function setMode(nextMode) {
         if (root.recording && nextMode !== "video")
             root.toggleRecording();
         root.mode = nextMode;
+        if (nextMode === "night") {
+            root.sendControlsRaw(false, 0.8, 0, 0, 0);
+        } else if (nextMode === "pro") {
+            root.sendControls();
+        } else {
+            root.sendControlsRaw(false, 0, 0, 0, 0);
+        }
     }
 
     function beautyPayload() {
@@ -383,6 +451,20 @@ Singleton {
                 root.refreshAlgoStatus();
             }
         }
+    }
+
+    Timer {
+        id: hdrFirstTimer
+        interval: 900
+        onTriggered: root.detectHdr()
+    }
+
+    Timer {
+        id: hdrPollTimer
+        interval: 5000
+        repeat: true
+        running: root.ready && !root.recording
+        onTriggered: root.detectHdr()
     }
 
     Timer {

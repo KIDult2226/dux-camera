@@ -8,6 +8,15 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Controls {
+    pub manual: bool,
+    pub ev: f32,
+    pub exposure_us: f32,
+    pub gain: f32,
+    pub wb_ct: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Open(String),
@@ -16,6 +25,7 @@ pub enum Request {
     Zoom(f32),
     Shoot(u32),
     Release(u32),
+    Controls(Controls),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +98,14 @@ impl Request {
             Request::Release(slot) => {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
+            }
+            Request::Controls(c) => {
+                out.push(7);
+                out.push(c.manual as u8);
+                out.extend_from_slice(&c.ev.to_le_bytes());
+                out.extend_from_slice(&c.exposure_us.to_le_bytes());
+                out.extend_from_slice(&c.gain.to_le_bytes());
+                out.extend_from_slice(&c.wb_ct.to_le_bytes());
             }
         }
         out

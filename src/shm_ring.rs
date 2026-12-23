@@ -134,6 +134,47 @@ impl FrameRing {
         Ok(())
     }
 
+    /// Copy the latest published frame out of the ring using the sequence
+    /// counter as a seqlock. Used for on-demand stock-algorithm inspection.
+    pub fn snapshot(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        unsafe {
+            let seq_ptr = &*self.data.add(OFF_SEQ).cast::<AtomicU64>();
+            for _ in 0..32 {
+                let before = seq_ptr.load(Ordering::Acquire);
+                if before == 0 || before & 1 != 0 {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let width = ptr::read(self.data.add(OFF_WIDTH).cast::<u32>()) as usize;
+                let height = ptr::read(self.data.add(OFF_HEIGHT).cast::<u32>()) as usize;
+                let stride = ptr::read(self.data.add(OFF_STRIDE).cast::<u32>()) as usize;
+                if width == 0
+                    || height == 0
+                    || stride < width * 4
+                    || stride.saturating_mul(height) > RING_BYTES
+                {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let mut copy = vec![0u8; stride * height];
+                ptr::copy_nonoverlapping(self.data.add(HEADER_SIZE), copy.as_mut_ptr(), copy.len());
+                if seq_ptr.load(Ordering::Acquire) != before {
+                    continue;
+                }
+                // Tighten rows to width*4 for consumers that expect packed BGRA.
+                if stride as u32 != (width * 4) as u32 {
+                    let mut packed = Vec::with_capacity(width * height * 4);
+                    for row in 0..height {
+                        packed.extend_from_slice(&copy[row * stride..row * stride + width * 4]);
+                    }
+                    return Ok((width as u32, height as u32, packed));
+                }
+                return Ok((width as u32, height as u32, copy));
+            }
+        }
+        Err("no published preview frame in ring".into())
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

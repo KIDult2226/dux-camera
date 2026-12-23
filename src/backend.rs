@@ -36,6 +36,7 @@ pub struct Backend {
     connection_seq: AtomicU64,
     camera: Mutex<Option<ActiveCamera>>,
     next_shot: AtomicU32,
+    stock: crate::stock::StockDetector,
 }
 
 struct ActiveCamera {
@@ -69,6 +70,7 @@ impl Backend {
             connection_seq: AtomicU64::new(1),
             camera: Mutex::new(None),
             next_shot: AtomicU32::new(1),
+            stock: crate::stock::StockDetector::new(),
         })
     }
 
@@ -184,17 +186,60 @@ impl Backend {
                 self.send_request(&Request::Zoom(zoom), &[])?;
                 Ok(json!({"ok": true, "zoom": zoom}))
             }
+            "camera.controls" => {
+                let manual = params
+                    .get("manual")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ev = param_f32(params, "ev").unwrap_or(0.0).clamp(-3.0, 3.0);
+                let exposure_us = param_f32(params, "exposure_us").unwrap_or(0.0).max(0.0);
+                let gain = param_f32(params, "gain").unwrap_or(0.0).max(0.0);
+                let wb_ct = param_f32(params, "wb_ct").unwrap_or(0.0).max(0.0);
+                self.send_request(
+                    &Request::Controls(crate::braun_proto::Controls {
+                        manual,
+                        ev,
+                        exposure_us,
+                        gain,
+                        wb_ct,
+                    }),
+                    &[],
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "manual": manual,
+                    "ev": ev,
+                    "exposure_us": exposure_us,
+                    "gain": gain,
+                    "wb_ct": wb_ct,
+                }))
+            }
             "camera.shoot" => self.shoot(params),
             "recording.start" => self.recording_start(params),
             "recording.stop" => self.recording_stop(),
-            "algo.status" => Ok(json!({
-                "beauty_preview": "gpu-shader",
-                "stock_libraries": {
-                    "loaded": false,
-                    "direct_load_probed": true,
-                    "note": "ArcSoft/BST/Meishe arm64 libs load under glibc shim + cleared ELF versions; JNI/API wiring pending",
-                },
-            })),
+            "algo.status" => {
+                let (loaded, note) = self.stock.available();
+                Ok(json!({
+                    "beauty_preview": "gpu-shader",
+                    "stock_libraries": {
+                        "loaded": loaded,
+                        "direct_load_probed": true,
+                        "hdr_engine": "arcsoft-hdrd",
+                        "wired": loaded,
+                        "note": note,
+                    },
+                }))
+            }
+            "algo.detect_hdr" => {
+                let (width, height, bgra) = self.ring.snapshot()?;
+                let mut result = self.stock.detect_hdr(width, height, &bgra)?;
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("engine".into(), json!("arcsoft-hdrd"));
+                    obj.insert("frame_width".into(), json!(width));
+                    obj.insert("frame_height".into(), json!(height));
+                }
+                Ok(result)
+            }
             "ui.show" => Ok(json!({"ok": true})),
             "ui.quit" => {
                 thread::spawn(|| {
@@ -476,6 +521,7 @@ fn recording_json(summary: &crate::mp4::Mp4Summary, dropped: u64) -> Value {
             "channels": a.channels,
             "frames": a.frames,
             "duration_ms": a.duration_ms,
+            "start_offset_ms": a.start_offset_ms,
         })),
         "audio_error": summary.audio_error,
         "beauty": summary.beauty_baked,

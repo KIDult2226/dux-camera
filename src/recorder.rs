@@ -12,7 +12,7 @@ use std::sync::{
     Arc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::{self, AacEncoder, AudioCapture};
 use crate::beauty::BeautySettings;
@@ -35,18 +35,21 @@ struct AudioWorker {
     rx: Receiver<AudioEvent>,
     done_rx: Receiver<()>,
     join: Option<JoinHandle<()>>,
+    start_offset_ms: Arc<AtomicU64>,
 }
 
 impl AudioWorker {
-    fn start() -> Self {
+    fn start(video_start: Instant) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let stop_thread = stop.clone();
+        let start_offset_ms = Arc::new(AtomicU64::new(0));
+        let offset_thread = start_offset_ms.clone();
         let join = thread::Builder::new()
             .name("duxcamera-audio".into())
             .spawn(move || {
-                let result = audio_thread(stop_thread, tx.clone());
+                let result = audio_thread(stop_thread, tx.clone(), video_start, offset_thread);
                 if let Err(error) = result {
                     let _ = tx.send(AudioEvent::Error(error));
                 }
@@ -58,10 +61,11 @@ impl AudioWorker {
             rx,
             done_rx,
             join,
+            start_offset_ms,
         }
     }
 
-    fn stop_and_collect(mut self) -> (Vec<Vec<u8>>, Option<String>) {
+    fn stop_and_collect(mut self) -> (Vec<Vec<u8>>, Option<String>, u32) {
         self.stop.store(true, Ordering::SeqCst);
         let done = self.done_rx.recv_timeout(Duration::from_millis(700)).is_ok();
         let mut packets = Vec::new();
@@ -88,7 +92,8 @@ impl AudioWorker {
             // Detach: the capture read returns within one 21 ms frame and exits.
             self.join.take();
         }
-        (packets, error)
+        let offset = self.start_offset_ms.load(Ordering::Relaxed).min(u32::MAX as u64) as u32;
+        (packets, error, offset)
     }
 }
 
@@ -98,8 +103,17 @@ impl Drop for AudioWorker {
     }
 }
 
-fn audio_thread(stop: Arc<AtomicBool>, tx: Sender<AudioEvent>) -> Result<(), String> {
+fn audio_thread(
+    stop: Arc<AtomicBool>,
+    tx: Sender<AudioEvent>,
+    video_start: Instant,
+    start_offset_ms: Arc<AtomicU64>,
+) -> Result<(), String> {
     let mut capture = AudioCapture::open()?;
+    // The record stream starts capturing inside `open`; whatever time elapsed
+    // from the first video frame to here is the audio track's edit-list delay.
+    let offset_ms = video_start.elapsed().as_millis().min(u32::MAX as u128) as u64;
+    start_offset_ms.store(offset_ms, Ordering::Relaxed);
     let mut encoder = AacEncoder::open(audio::SAMPLE_RATE, audio::CHANNELS, audio::BITRATE)?;
     let frame_len = encoder.frame_length;
     let mut pcm = vec![0i16; frame_len * encoder.channels];
@@ -245,6 +259,7 @@ fn worker(
     let mut encoder: Option<HardwareEncoder> = None;
     let mut writer: Option<Mp4Writer> = None;
     let mut audio_worker: Option<AudioWorker> = None;
+    let mut video_start: Option<Instant> = None;
     let mut frames = 0usize;
     let mut error: Option<String> = None;
 
@@ -259,6 +274,7 @@ fn worker(
                 if error.is_some() {
                     continue;
                 }
+                let frame_start = *video_start.get_or_insert_with(Instant::now);
                 if encoder.is_none() {
                     let (even_w, even_h, _) = bgra_to_nv12(&bgra, width, height);
                     if even_w < 128 || even_h < 128 {
@@ -287,7 +303,7 @@ fn worker(
                         Ok(enc) => {
                             encoder = Some(enc);
                             if audio {
-                                audio_worker = Some(AudioWorker::start());
+                                audio_worker = Some(AudioWorker::start(frame_start));
                             }
                         }
                         Err(e) => {
@@ -333,9 +349,9 @@ fn worker(
         }
     }
 
-    let (audio_packets, mut audio_error) = match audio_worker.take() {
+    let (audio_packets, mut audio_error, audio_start_offset_ms) = match audio_worker.take() {
         Some(worker) => worker.stop_and_collect(),
-        None => (Vec::new(), None),
+        None => (Vec::new(), None, 0),
     };
     if let Some(e) = error {
         return Err(e);
@@ -373,7 +389,7 @@ fn worker(
             frame_samples: 1024,
             asc: vec![0x11, 0x90],
         };
-        match writer.attach_audio(config, &audio_packets) {
+        match writer.attach_audio(config, &audio_packets, audio_start_offset_ms) {
             Ok(_) => {}
             Err(e) => {
                 if audio_error.is_none() {

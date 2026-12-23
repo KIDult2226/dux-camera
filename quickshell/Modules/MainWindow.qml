@@ -842,6 +842,132 @@ FloatingWindow {
         }
     }
 
+    // Professional controls: manual shutter/ISO/WB and auto EV bias through
+    // Braun's extended Controls request (braun 2026.12.23+).
+    Rectangle {
+        id: proPanel
+        visible: Camera.mode === "pro" && Camera.streaming && !window.settingsOpen && !window.beautyOpen
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: bottomDeck.top
+        anchors.bottomMargin: Style.spacingS
+        width: Math.min(window.width - 32, 620)
+        height: proColumn.implicitHeight + Style.spacingM * 2
+        radius: Style.cornerRadiusXL
+        color: Theme.withAlpha(Theme.surfaceContainerLow, 0.90)
+        border.width: 1
+        border.color: Theme.edgeColor
+        z: 35
+
+        Column {
+            id: proColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.spacingM
+            spacing: Style.spacingS
+
+            RowLayout {
+                width: parent.width
+                StyledText {
+                    text: "专业模式"
+                    color: Theme.surfaceText
+                    font.pixelSize: Style.fontSizeMedium
+                    font.weight: Style.fontWeightMedium
+                }
+                Item { Layout.fillWidth: true }
+                StyledText {
+                    text: Camera.proManual ? "手动曝光" : "自动曝光"
+                    color: Theme.primary
+                    font.pixelSize: Style.fontSizeSmall
+                }
+                DToggle {
+                    hideText: true
+                    checked: Camera.proManual
+                    Layout.alignment: Qt.AlignVCenter
+                    onToggled: value => {
+                        Camera.proManual = value;
+                        Camera.sendControls();
+                    }
+                }
+            }
+            RowLayout {
+                width: parent.width
+                StyledText { text: "EV " + (Camera.proEv >= 0 ? "+" : "") + Camera.proEv.toFixed(1); color: Theme.surfaceText; font.pixelSize: Style.fontSizeSmall }
+                DSlider {
+                    id: proEvSlider
+                    Layout.fillWidth: true
+                    minimum: -20
+                    maximum: 20
+                    step: 5
+                    onSliderValueChanged: newValue => {
+                        Camera.proEv = newValue / 10.0;
+                        if (!Camera.proManual) Camera.sendControls();
+                    }
+                }
+                Binding { target: proEvSlider; property: "value"; value: Math.round(Camera.proEv * 10); restoreMode: Binding.RestoreNone }
+            }
+            RowLayout {
+                visible: Camera.proManual
+                width: parent.width
+                StyledText { text: "快门 " + Camera.proExposureMs.toFixed(0) + " ms"; color: Theme.surfaceText; font.pixelSize: Style.fontSizeSmall }
+                DSlider {
+                    id: proExposureSlider
+                    Layout.fillWidth: true
+                    minimum: 1
+                    maximum: 32
+                    step: 1
+                    onSliderValueChanged: newValue => {
+                        Camera.proExposureMs = newValue;
+                        Camera.sendControls();
+                    }
+                }
+                Binding { target: proExposureSlider; property: "value"; value: Math.round(Camera.proExposureMs); restoreMode: Binding.RestoreNone }
+            }
+            RowLayout {
+                visible: Camera.proManual
+                width: parent.width
+                StyledText { text: "ISO " + Camera.proGain.toFixed(1) + "x"; color: Theme.surfaceText; font.pixelSize: Style.fontSizeSmall }
+                DSlider {
+                    id: proGainSlider
+                    Layout.fillWidth: true
+                    minimum: 10
+                    maximum: 155
+                    step: 5
+                    onSliderValueChanged: newValue => {
+                        Camera.proGain = newValue / 10.0;
+                        Camera.sendControls();
+                    }
+                }
+                Binding { target: proGainSlider; property: "value"; value: Math.round(Camera.proGain * 10); restoreMode: Binding.RestoreNone }
+            }
+            RowLayout {
+                width: parent.width
+                StyledText { text: Camera.proWbAuto ? "白平衡 自动" : ("白平衡 " + Camera.proWbCt.toFixed(0) + " K"); color: Theme.surfaceText; font.pixelSize: Style.fontSizeSmall }
+                DSlider {
+                    id: proWbSlider
+                    Layout.fillWidth: true
+                    enabled: !Camera.proWbAuto
+                    minimum: 2500
+                    maximum: 8000
+                    step: 100
+                    onSliderValueChanged: newValue => {
+                        Camera.proWbCt = newValue;
+                        Camera.sendControls();
+                    }
+                }
+                Binding { target: proWbSlider; property: "value"; value: Math.round(Camera.proWbCt); restoreMode: Binding.RestoreNone }
+                DToggle {
+                    hideText: true
+                    checked: Camera.proWbAuto
+                    onToggled: value => {
+                        Camera.proWbAuto = value;
+                        Camera.sendControls();
+                    }
+                }
+            }
+        }
+    }
+
     // Bottom controls.
     Item {
         id: bottomDeck
@@ -1266,10 +1392,27 @@ FloatingWindow {
                         }
                         StyledText {
                             width: parent.width
-                            text: "预览美颜：GPU Shader；保存照片/录像：CPU 烘焙同一套磨皮/美白/红润/滤镜\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.note || Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测")
+                            text: "预览美颜：GPU Shader；保存照片/录像：CPU 烘焙同一套磨皮/美白/红润/滤镜\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.note || Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测") + "\nArcSoft HDRD：" + (Camera.hdrError !== "" ? Camera.hdrError : (Camera.hdrEngine !== "" ? ("分数 " + Camera.hdrScore.toFixed(3) + " / " + Camera.hdrScore2.toFixed(3) + " · 类别 " + Camera.hdrClass + " · Y " + Camera.hdrYMean.toFixed(1)) : "尚未检测"))
                             color: Theme.surfaceVariantText
                             font.pixelSize: Style.fontSizeSmall
                             wrapMode: Text.WordWrap
+                        }
+                        Rectangle {
+                            width: 150
+                            height: 36
+                            radius: 18
+                            color: Theme.primary
+                            visible: Camera.ready
+                            StyledText {
+                                anchors.centerIn: parent
+                                text: Camera.hdrBusy ? "检测中…" : "检测 HDR 场景"
+                                color: Theme.surfaceText
+                                font.pixelSize: Style.fontSizeSmall
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: Camera.detectHdr()
+                            }
                         }
                     }
                 }
