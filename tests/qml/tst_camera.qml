@@ -150,6 +150,25 @@ TestCase {
         compare(Camera.focusStatusText, "对焦失败");
     }
 
+    function test_focus_done_event_reports_braun_completion() {
+        reset();
+        Camera.streaming = true;
+        Camera.opening = false;
+        Camera.lensAvailable = true;
+        Camera.focusAt(0.4, 0.6);
+        const call = Backend.takeCall("camera.focus");
+        verify(call);
+        call.callback({ "ok": true, "lens": true, "fixed_focus": false });
+        compare(Camera.focusState, "scanning");
+        Backend.emit("camera.focus.done", { "x": 0.4, "y": 0.6, "position": 352 });
+        compare(Camera.focusState, "done");
+        compare(Camera.focusStatusText, "对焦完成");
+        Camera.focusState = "idle";
+        Camera.focusStatusText = "";
+        Backend.emit("camera.focus.done", { "x": 0.4, "y": 0.6, "position": 352 });
+        compare(Camera.focusState, "idle", "stale focus completion must not reopen the ring");
+    }
+
     function test_compare_original_disables_all_processing() {
         reset();
         Camera.cameraId = "ov13b10";

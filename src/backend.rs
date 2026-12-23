@@ -907,6 +907,14 @@ fn handle_reply(
             emit_to(subscribers, "photo.captured", json!({"shot": shot}));
             true
         }
+        Reply::Focused { x, y, position } => {
+            emit_to(
+                subscribers,
+                "camera.focus.done",
+                json!({"x": x, "y": y, "position": position}),
+            );
+            true
+        }
         Reply::Saved(shot) => {
             let job = shot_jobs
                 .lock()

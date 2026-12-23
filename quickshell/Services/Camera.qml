@@ -185,6 +185,13 @@ Singleton {
             root.sensorHeight = data.height || root.sensorHeight;
             root.lensAvailable = Boolean(data.lens);
         });
+        Backend.subscribe("camera.focus.done", _data => {
+            if (root.focusState !== "scanning")
+                return;
+            focusTimeoutTimer.stop();
+            root.focusState = "done";
+            root.focusStatusText = "对焦完成";
+        });
         Backend.subscribe("camera.closed", _data => {
             root.streaming = false;
             root.opening = false;
