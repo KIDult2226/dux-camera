@@ -29,7 +29,7 @@ Probed libraries:
 | `libbst_ai_scene_jni.so` | loads; JNI + `BSTAISceneInit/Render` |
 | `libjniBstFilter.so` | loads; JNI + `bstFilterInit/bstProcessFilter` |
 | `libBSTDSLR.so` | loads; `BSTAISceneInit/Render/GetVersion` |
-| `libNvEffectSdkCore.so` (Meishe) | loads with the above + cleanup stubs; `JNI_OnLoad` |
+| `libNvEffectSdkCore.so` (Meishe) | loads with clear_versions + shims; `JNI_OnLoad`; keep init_array |
 
 `probe.c` reports `LOAD OK` for all six and exits 0 when run with the shim
 preloaded. Process exit must use `_exit` (or skip destructors), because
@@ -106,23 +106,56 @@ crashes in `__emutls_get_address`; `duxcamera-bst` supports `DUXCAMERA_BST_NO_OM
 to patch `GOMP_parallel` to a direct call, and the backend sets it for filter
 helper spawns (still uses the same LUTs, single-threaded).
 
+## Wired: Meishe stock front beauty (2026-12-24)
+
+`native/meishe.c` is an isolated helper (`duxcamera-meishe`) that loads the
+private `libNvEffectSdkCore.so` copy (cleared bionic symbol versions; its
+libc++ static constructors are kept, unlike the older probe) with a small
+clean-room fake JNIEnv implementing the Context/PackageManager/
+SharedPreferences/ByteBuffer/ClassLoader callbacks the SDK touches during
+license verification and rendering. The helper provides:
+
+- Android asset shim (`AAssetManager_open/read/seek` backed by
+  `DUXCAMERA_STOCK_ASSETS`), license verification via `com_zui_camera.lic`,
+  `nativeInit`, `nativeCreateEffectRenderCore`, `nativeCreateVideoEffect("Beauty")`.
+- EGL surfaceless GLES 3.2 render core (`EGL_PLATFORM=surfaceless`, freedreno
+  Adreno 830), running the stock `Beauty` effect in the exact NV21/limited
+  range/Rec.601 capture-buffer path (`nativeRenderEffectWithBuffer`).
+- Per-frame `Strength` (smooth), `Whitening`, `Reddening` parameters from the
+  system beauty profile; `Default Beauty Enabled=false`, `Whitening Lut
+  Enabled=true` as the stock `MeisheEffect.setGeneralBeautySupport` path.
+- Binary stdio protocol carrying NV21 frames (BT.601 conversion happens in
+  `src/nv12.rs`/`native/beauty.c`); `src/meishe.rs` spawns it lazily for the
+  front camera and stops it when the front stream closes. Broker falls back
+  to the clean-room formula only if the stock helper/libs/assets are missing.
+- Native bionic/glibc shim additions: filesystem-backed AAsset manager,
+  `nl_langinfo` guard for libc++ locale, and a 56-byte bionic
+  `pthread_attr_t` side table translated to glibc's 64-byte attr at
+  `pthread_create`.
+
+The stock beauty helper applies to every non-Dux front-camera caller through
+`org.braun`/v4l2/PipeWire/DroidLoom; Dux keeps its own adjustable clean-room
+parameters (it sends the broker Configure override). Runtime benchmark of the
+stock effect (excluding pipe/copy): 800x600 ~4-5 ms/frame, 1632x1224 ~6 ms/frame,
+helper RSS ~95-100 MB while active and exits with the front stream. Dux
+live/photo clean-room beauty remains available as the app's free-parameter
+path; Meishe's own preview texture path is not used because the capture
+buffer path already works headlessly and avoids the earlier Mesa texture crash.
+
 ## Not yet done
 
-- Meishe beauty (`libNvEffectSdkCore.so`) remains direct-load / `JNI_OnLoad`
-  probed only; stock assets `com_zui_camera.lic`, `ms_face106_v3.0.0.model`,
-  `warm.mslut`, `zrDY.mslut` are located, but the Meishe JNI native-method
-  table, EGL/GLES render core, asset package manager and license plumbing are
-  not wired. The clean-room CPU beauty pipeline (preview/video/photo) and Haar face box remain the
-  active beauty path.
+- Live bokeh with a detected face is CPU-bound (~7 fps at 800x600); recording
+  fills gaps with repeated frames, so the video's effective face-bokeh update
+  rate is lower than 30 fps. The 600x800 OV02B10 preview is processed at its
+  native preview size.
+- Meishe beauty parameters beyond Strength/Whitening/Reddening (face shape,
+  big eyes, AI beauty presets, Meishe filters) remain unwired; TB522FU's
+  `MEISHE_BEAUTY` feature uses the basic beauty strength path.
 - Static C++ constructors are still skipped for the private library copies;
   BST bokeh/scene need selective `.init_array` entries (`safe`), while the
   filter path works without them.
 - Stock scene IDs 15/unknown map to 未识别; 8/10/11 labels come from the stock
   `str_bst_ai_scene_*` resource table and still need real-scene confirmation.
-- Live bokeh with a detected face is CPU-bound (~7 fps at 800x600); recording
-  fills gaps with repeated frames, so the video's effective face-bokeh update
-  rate is lower than 30 fps. The 600x800 OV02B10 preview is processed at its
-  native preview size.
 
 ## Reproduce
 

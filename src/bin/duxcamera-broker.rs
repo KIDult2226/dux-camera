@@ -832,6 +832,11 @@ impl Broker {
                 return;
             }
         }
+        // Braun's hardware photo memfd is a fixed-size slot; trim trailing
+        // padding after the last JPEG EOI before handing it to clients.
+        if let Some(pos) = bytes.windows(2).rposition(|w| w == [0xff, 0xd9]) {
+            bytes.truncate(pos + 2);
+        }
         let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
         let profile = if job.front {
             let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
