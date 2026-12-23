@@ -1198,6 +1198,34 @@ FloatingWindow {
                             font.pixelSize: Style.fontSizeSmall
                             wrapMode: Text.WordWrap
                         }
+                        Row {
+                            width: parent.width
+                            height: 48
+
+                            Column {
+                                width: parent.width - 70
+                                StyledText {
+                                    text: "录像录音"
+                                    color: Theme.surfaceText
+                                    font.pixelSize: Style.fontSizeMedium
+                                }
+                                StyledText {
+                                    text: "默认输入源 48 kHz 立体声 · FDK AAC-LC 128 kbps 直接写入 MP4"
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: Style.fontSizeSmall
+                                }
+                            }
+                            DToggle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                hideText: true
+                                checked: SettingsData.recordAudio
+                                enabled: !Camera.recording
+                                onToggled: value => {
+                                    SettingsData.recordAudio = value;
+                                    SettingsData.save();
+                                }
+                            }
+                        }
 
                         StyledText {
                             text: "图库联动"
@@ -1238,7 +1266,7 @@ FloatingWindow {
                         }
                         StyledText {
                             width: parent.width
-                            text: "预览美颜：GPU Shader（磨皮/美白/红润/滤镜）\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测")
+                            text: "预览美颜：GPU Shader；保存照片/录像：CPU 烘焙同一套磨皮/美白/红润/滤镜\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.note || Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测")
                             color: Theme.surfaceVariantText
                             font.pixelSize: Style.fontSizeSmall
                             wrapMode: Text.WordWrap

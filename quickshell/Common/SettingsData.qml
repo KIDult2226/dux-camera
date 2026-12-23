@@ -24,6 +24,7 @@ Singleton {
     property bool showGrid: false
     property bool mirrorFront: true
     property string videoCodec: "h264"
+    property bool recordAudio: true
     property bool beautyEnabled: true
     property int beautySmooth: 45
     property int beautyWhiten: 30
@@ -54,6 +55,8 @@ Singleton {
                 root.mirrorFront = data.mirrorFront;
             if (typeof data.videoCodec === "string")
                 root.videoCodec = data.videoCodec;
+            if (typeof data.recordAudio === "boolean")
+                root.recordAudio = data.recordAudio;
             if (typeof data.beautyEnabled === "boolean")
                 root.beautyEnabled = data.beautyEnabled;
             if (typeof data.beautySmooth === "number")
@@ -77,6 +80,7 @@ Singleton {
             "showGrid": root.showGrid,
             "mirrorFront": root.mirrorFront,
             "videoCodec": root.videoCodec,
+            "recordAudio": root.recordAudio,
             "beautyEnabled": root.beautyEnabled,
             "beautySmooth": root.beautySmooth,
             "beautyWhiten": root.beautyWhiten,
@@ -115,6 +119,8 @@ Singleton {
                 return false;
             if (key === "videoCodec" && root.videoCodec !== "h264")
                 return false;
+            if (key === "recordAudio" && root.recordAudio !== true)
+                return false;
         }
         return true;
     }
@@ -152,6 +158,9 @@ Singleton {
                 break;
             case "videoCodec":
                 root.videoCodec = "h264";
+                break;
+            case "recordAudio":
+                root.recordAudio = true;
                 break;
             }
         }

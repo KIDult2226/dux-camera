@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use crate::beauty::BeautySettings;
 use crate::braun_client::{self, BraunSession};
 use crate::braun_proto::{self, Reply, Request};
 use crate::enc_sys::Codec;
@@ -43,8 +44,13 @@ struct ActiveCamera {
     stop: Arc<AtomicBool>,
     join: JoinHandle<()>,
     preview: Arc<Mutex<PreviewState>>,
-    shot_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
+}
+
+struct ShotJob {
+    path: PathBuf,
+    beauty: Option<BeautySettings>,
 }
 
 struct OpenedInfo {
@@ -217,7 +223,7 @@ impl Backend {
         let send_socket = Arc::new(unsafe { OwnedFd::from_raw_fd(dup_fd) });
         let stop = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(Mutex::new(PreviewState::default()));
-        let shot_paths = Arc::new(Mutex::new(HashMap::new()));
+        let shot_jobs = Arc::new(Mutex::new(HashMap::new()));
         let recorder = Arc::new(Mutex::new(None::<Recorder>));
         let subscribers = self.subscribers.clone();
         let ring = self.ring.clone();
@@ -226,7 +232,7 @@ impl Backend {
         let id_owned = id.to_string();
         let camera_id_for_thread = id_owned.clone();
         let preview_thread = preview.clone();
-        let shots_thread = shot_paths.clone();
+        let shots_thread = shot_jobs.clone();
         let recorder_thread = recorder.clone();
         let stop_thread = stop.clone();
         let join = thread::Builder::new()
@@ -252,7 +258,7 @@ impl Backend {
             stop,
             join,
             preview,
-            shot_paths,
+            shot_jobs,
             recorder,
         };
         *self.camera.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
@@ -337,11 +343,19 @@ impl Backend {
         }
         let file = File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
         let shot = self.next_shot.fetch_add(1, Ordering::Relaxed);
+        let beauty = params.get("beauty").and_then(BeautySettings::from_json);
+        let beauty_baked = beauty.is_some();
         active
-            .shot_paths
+            .shot_jobs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(shot, path.clone());
+            .insert(
+                shot,
+                ShotJob {
+                    path: path.clone(),
+                    beauty,
+                },
+            );
         braun_proto::send(
             active.send_socket.as_raw_fd(),
             &Request::Shoot(shot).encode(),
@@ -352,6 +366,7 @@ impl Backend {
         Ok(json!({
             "shot": shot,
             "path": path.to_string_lossy(),
+            "beauty": beauty_baked,
         }))
     }
 
@@ -382,11 +397,17 @@ impl Backend {
         let fps = param_usize(params, "fps").unwrap_or(30).clamp(1, 120);
         let bitrate = param_usize(params, "bitrate").unwrap_or(8_000_000);
         let gop = param_usize(params, "gop").unwrap_or(fps * 2);
+        let audio = params
+            .get("audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let beauty = params.get("beauty").and_then(BeautySettings::from_json);
+        let beauty_active = beauty.is_some();
         let path = match param_str(params, "path") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => default_video_path(),
         };
-        let recorder = Recorder::start(path.clone(), codec, fps, bitrate, gop);
+        let recorder = Recorder::start(path.clone(), codec, fps, bitrate, gop, audio, beauty);
         let path_string = recorder.path.clone();
         let rec_codec = recorder.codec.as_str().to_string();
         *active.recorder.lock().unwrap_or_else(|p| p.into_inner()) = Some(recorder);
@@ -399,6 +420,8 @@ impl Backend {
             "width": preview.width & !1,
             "height": preview.height & !1,
             "device": crate::recorder::encoder_device(),
+            "audio": audio,
+            "beauty": beauty_active,
         });
         emit_to(&self.subscribers, "recording.started", data.clone());
         Ok(data)
@@ -447,6 +470,15 @@ fn recording_json(summary: &crate::mp4::Mp4Summary, dropped: u64) -> Value {
         "fps": summary.fps,
         "codec": summary.codec,
         "duration_ms": summary.duration_ms,
+        "audio": summary.audio.as_ref().map(|a| json!({
+            "codec": a.codec,
+            "sample_rate": a.sample_rate,
+            "channels": a.channels,
+            "frames": a.frames,
+            "duration_ms": a.duration_ms,
+        })),
+        "audio_error": summary.audio_error,
+        "beauty": summary.beauty_baked,
         "dropped": dropped,
     })
 }
@@ -458,7 +490,7 @@ fn camera_thread(
     subscribers: Subscribers,
     ring: Arc<FrameRing>,
     preview: Arc<Mutex<PreviewState>>,
-    shot_paths: Arc<Mutex<HashMap<u32, PathBuf>>>,
+    shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
     opened_tx: mpsc::Sender<Result<OpenedInfo, String>>,
 ) {
@@ -518,7 +550,7 @@ fn camera_thread(
                     &subscribers,
                     &ring,
                     &preview,
-                    &shot_paths,
+                    &shot_jobs,
                     &recorder,
                 ) {
                     break;
@@ -554,7 +586,7 @@ fn handle_reply(
     subscribers: &Subscribers,
     ring: &FrameRing,
     preview: &Mutex<PreviewState>,
-    shot_paths: &Mutex<HashMap<u32, PathBuf>>,
+    shot_jobs: &Mutex<HashMap<u32, ShotJob>>,
     recorder: &Mutex<Option<Recorder>>,
 ) -> bool {
     match reply {
@@ -622,21 +654,48 @@ fn handle_reply(
             true
         }
         Reply::Saved(shot) => {
-            let path = shot_paths
+            let job = shot_jobs
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&shot);
-            let path_string = path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            emit_to(
-                subscribers,
-                "photo.saved",
-                json!({"shot": shot, "path": path_string}),
-            );
-            if let Some(path) = path {
-                notify_gallery(path);
+            let Some(job) = job else {
+                emit_to(
+                    subscribers,
+                    "photo.saved",
+                    json!({"shot": shot, "path": "", "beauty": false}),
+                );
+                return true;
+            };
+            let path = job.path;
+            let path_string = path.to_string_lossy().into_owned();
+            let beauty_baked = job.beauty.is_some();
+            let subs = subscribers.clone();
+            let join = thread::Builder::new()
+                .name("duxcamera-photo-beauty".into())
+                .spawn(move || {
+                    if let Some(settings) = job.beauty.as_ref() {
+                        if let Err(error) = settings.apply_jpeg_file(&path_string) {
+                            emit_to(
+                                &subs,
+                                "photo.failed",
+                                json!({"shot": shot, "error": error}),
+                            );
+                            return;
+                        }
+                    }
+                    emit_to(
+                        &subs,
+                        "photo.saved",
+                        json!({"shot": shot, "path": path_string, "beauty": beauty_baked}),
+                    );
+                    notify_gallery(PathBuf::from(path_string));
+                });
+            if join.is_err() {
+                emit_to(
+                    subscribers,
+                    "photo.failed",
+                    json!({"shot": shot, "error": "spawn beauty worker failed"}),
+                );
             }
             true
         }
@@ -650,7 +709,7 @@ fn handle_reply(
                 stop.store(true, Ordering::SeqCst);
                 false
             } else {
-                shot_paths
+                shot_jobs
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&shot);

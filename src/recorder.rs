@@ -6,20 +6,119 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use crate::audio::{self, AacEncoder, AudioCapture};
+use crate::beauty::BeautySettings;
 use crate::enc_sys::{Codec, HardwareEncoder};
-use crate::mp4::{Mp4Summary, Mp4Writer};
+use crate::mp4::{AudioConfig, Mp4Summary, Mp4Writer};
 use crate::nv12::bgra_to_nv12;
 
 enum Message {
     Frame { width: usize, height: usize, bgra: Vec<u8> },
     Stop,
+}
+
+enum AudioEvent {
+    Packet(Vec<u8>),
+    Error(String),
+}
+
+struct AudioWorker {
+    stop: Arc<AtomicBool>,
+    rx: Receiver<AudioEvent>,
+    done_rx: Receiver<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl AudioWorker {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stop_thread = stop.clone();
+        let join = thread::Builder::new()
+            .name("duxcamera-audio".into())
+            .spawn(move || {
+                let result = audio_thread(stop_thread, tx.clone());
+                if let Err(error) = result {
+                    let _ = tx.send(AudioEvent::Error(error));
+                }
+                let _ = done_tx.send(());
+            })
+            .ok();
+        Self {
+            stop,
+            rx,
+            done_rx,
+            join,
+        }
+    }
+
+    fn stop_and_collect(mut self) -> (Vec<Vec<u8>>, Option<String>) {
+        self.stop.store(true, Ordering::SeqCst);
+        let done = self.done_rx.recv_timeout(Duration::from_millis(700)).is_ok();
+        let mut packets = Vec::new();
+        let mut error = None;
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                AudioEvent::Packet(packet) if !packet.is_empty() => packets.push(packet),
+                AudioEvent::Packet(_) => {}
+                AudioEvent::Error(message) => {
+                    if error.is_none() {
+                        error = Some(message);
+                    }
+                }
+            }
+        }
+        if done {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        } else {
+            if error.is_none() {
+                error = Some("audio capture did not stop in time".into());
+            }
+            // Detach: the capture read returns within one 21 ms frame and exits.
+            self.join.take();
+        }
+        (packets, error)
+    }
+}
+
+impl Drop for AudioWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn audio_thread(stop: Arc<AtomicBool>, tx: Sender<AudioEvent>) -> Result<(), String> {
+    let mut capture = AudioCapture::open()?;
+    let mut encoder = AacEncoder::open(audio::SAMPLE_RATE, audio::CHANNELS, audio::BITRATE)?;
+    let frame_len = encoder.frame_length;
+    let mut pcm = vec![0i16; frame_len * encoder.channels];
+    let mut out = vec![0u8; audio::OUT_CAP];
+    while !stop.load(Ordering::Relaxed) {
+        capture.read(&mut pcm)?;
+        let n = encoder.encode(&pcm, &mut out)?;
+        if n > 0 {
+            let _ = tx.send(AudioEvent::Packet(out[..n].to_vec()));
+        }
+    }
+    loop {
+        let n = encoder.flush(&mut out)?;
+        if n == 0 {
+            break;
+        }
+        let _ = tx.send(AudioEvent::Packet(out[..n].to_vec()));
+    }
+    Ok(())
 }
 
 pub struct Recorder {
@@ -55,13 +154,15 @@ impl Recorder {
         fps: usize,
         bitrate: usize,
         gop: usize,
+        audio: bool,
+        beauty: Option<BeautySettings>,
     ) -> Self {
         let (tx, rx) = sync_channel::<Message>(3);
         let dropped = Arc::new(AtomicU64::new(0));
         let path_string = path.to_string_lossy().into_owned();
         let join = thread::Builder::new()
             .name("duxcamera-encoder".into())
-            .spawn(move || worker(rx, path, codec, fps, bitrate, gop))
+            .spawn(move || worker(rx, path, codec, fps, bitrate, gop, audio, beauty))
             .expect("spawn hardware recorder thread");
         Self {
             tx: Some(tx),
@@ -137,9 +238,13 @@ fn worker(
     fps: usize,
     bitrate: usize,
     gop: usize,
+    audio: bool,
+    beauty: Option<BeautySettings>,
 ) -> Result<Mp4Summary, String> {
+    let beauty_active = beauty.is_some();
     let mut encoder: Option<HardwareEncoder> = None;
     let mut writer: Option<Mp4Writer> = None;
+    let mut audio_worker: Option<AudioWorker> = None;
     let mut frames = 0usize;
     let mut error: Option<String> = None;
 
@@ -149,7 +254,7 @@ fn worker(
             Message::Frame {
                 width,
                 height,
-                bgra,
+                mut bgra,
             } => {
                 if error.is_some() {
                     continue;
@@ -179,12 +284,20 @@ fn worker(
                         bitrate,
                         gop,
                     ) {
-                        Ok(enc) => encoder = Some(enc),
+                        Ok(enc) => {
+                            encoder = Some(enc);
+                            if audio {
+                                audio_worker = Some(AudioWorker::start());
+                            }
+                        }
                         Err(e) => {
                             error = Some(e);
                             continue;
                         }
                     }
+                }
+                if let Some(settings) = beauty.as_ref() {
+                    settings.apply_bgra(&mut bgra, width, height);
                 }
                 let (nw, nh, nv12) = bgra_to_nv12(&bgra, width, height);
                 let enc = encoder.as_mut().expect("encoder initialized");
@@ -220,6 +333,10 @@ fn worker(
         }
     }
 
+    let (audio_packets, mut audio_error) = match audio_worker.take() {
+        Some(worker) => worker.stop_and_collect(),
+        None => (Vec::new(), None),
+    };
     if let Some(e) = error {
         return Err(e);
     }
@@ -248,7 +365,28 @@ fn worker(
         }
     }
     drop(encoder);
-    let summary = writer.finish()?;
+    if audio && !audio_packets.is_empty() {
+        let config = AudioConfig {
+            sample_rate: audio::SAMPLE_RATE,
+            channels: audio::CHANNELS,
+            bitrate: audio::BITRATE,
+            frame_samples: 1024,
+            asc: vec![0x11, 0x90],
+        };
+        match writer.attach_audio(config, &audio_packets) {
+            Ok(_) => {}
+            Err(e) => {
+                if audio_error.is_none() {
+                    audio_error = Some(format!("attach audio track: {e}"));
+                }
+            }
+        }
+    } else if audio && audio_error.is_none() {
+        audio_error = Some("no audio packets captured".into());
+    }
+    let mut summary = writer.finish()?;
+    summary.audio_error = audio_error;
+    summary.beauty_baked = beauty_active;
     Ok(summary)
 }
 

@@ -117,7 +117,8 @@ Singleton {
             if (data && data.path) {
                 root.lastPhotoPath = data.path;
                 root.lastThumbPath = data.path;
-                root.toast("已保存 · " + data.path.split("/").pop());
+                const beauty = data.beauty ? " · 美颜" : "";
+                root.toast("已保存 · " + data.path.split("/").pop() + beauty);
             }
         });
         Backend.subscribe("photo.failed", data => {
@@ -144,7 +145,9 @@ Singleton {
                 }
                 const secs = ((data.duration_ms || 0) / 1000).toFixed(1);
                 const detail = data.dropped ? (" · 丢帧 " + data.dropped) : "";
-                root.toast("硬件编码完成 · " + secs + " 秒 · " + (data.codec || "") + detail);
+                const sound = data.audio ? (" · " + String(data.audio.codec || "aac").toUpperCase() + " " + data.audio.sample_rate / 1000 + "k") : (data.audio_error ? " · 音频失败" : "");
+                const beauty = data.beauty ? " · 美颜已烘焙" : "";
+                root.toast("硬件编码完成 · " + secs + " 秒 · " + (data.codec || "") + sound + beauty + detail);
             }
         });
         Backend.subscribe("recording.failed", data => {
@@ -257,6 +260,16 @@ Singleton {
         root.mode = nextMode;
     }
 
+    function beautyPayload() {
+        return {
+            "enabled": SettingsData.beautyEnabled,
+            "smooth": SettingsData.beautySmooth,
+            "whiten": SettingsData.beautyWhiten,
+            "rosy": SettingsData.beautyRosy,
+            "filter": SettingsData.beautyFilter
+        };
+    }
+
     function shoot() {
         if (root.photoBusy || root.recording || root.opening || !root.streaming)
             return;
@@ -265,7 +278,7 @@ Singleton {
             return;
         }
         root.photoBusy = true;
-        Backend.call("camera.shoot", null, res => {
+        Backend.call("camera.shoot", { "beauty": root.beautyPayload() }, res => {
             if (res.error) {
                 root.photoBusy = false;
                 root.errorMessage = String(res.error);
@@ -287,7 +300,9 @@ Singleton {
                 "codec": root.activeCodec,
                 "fps": 30,
                 "bitrate": root.activeCodec === "hevc" ? 8000000 : 8000000,
-                "gop": 60
+                "gop": 60,
+                "audio": SettingsData.recordAudio,
+                "beauty": root.beautyPayload()
             }, res => {
                 if (res.error) {
                     root.recordingBusy = false;
@@ -301,7 +316,7 @@ Singleton {
                 root.recordingStartedAtMs = Date.now();
                 root.recordingElapsedMs = 0;
                 root.lastVideoPath = res.path || "";
-                root.toast("Iris 硬件编码 · " + String(res.codec || "").toUpperCase() + " · " + (res.device || "/dev/video16"));
+                root.toast("Iris 硬件编码 · " + String(res.codec || "").toUpperCase() + " · " + (res.device || "/dev/video16") + (res.audio ? " · AAC" : " · 静音"));
             });
         } else {
             root.recordingBusy = true;

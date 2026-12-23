@@ -29,6 +29,33 @@ pub struct Mp4Summary {
     pub fps: usize,
     pub codec: String,
     pub duration_ms: u64,
+    pub audio: Option<AudioSummary>,
+    pub audio_error: Option<String>,
+    pub beauty_baked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate: u32,
+    pub frame_samples: u32,
+    pub asc: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioSummary {
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames: usize,
+    pub duration_ms: u64,
+}
+
+struct AudioTrack {
+    config: AudioConfig,
+    data_start: u64,
+    sizes: Vec<u32>,
 }
 
 pub struct Mp4Writer {
@@ -41,6 +68,7 @@ pub struct Mp4Writer {
     mdat_start: u64,
     data_start: u64,
     samples: Vec<Sample>,
+    audio: Option<AudioTrack>,
     vps: Vec<Vec<u8>>,
     sps: Vec<Vec<u8>>,
     pps: Vec<Vec<u8>>,
@@ -96,11 +124,54 @@ impl Mp4Writer {
             mdat_start,
             data_start,
             samples: Vec::new(),
+            audio: None,
             vps: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
             finished: false,
         })
+    }
+
+    /// Append a contiguous AAC audio track after the video samples. Called
+    /// once just before `finish`; encoded packets are buffered by the caller.
+    pub fn attach_audio(
+        &mut self,
+        config: AudioConfig,
+        packets: &[Vec<u8>],
+    ) -> Result<bool, String> {
+        if self.finished {
+            return Err("MP4 writer already finished".into());
+        }
+        if self.audio.is_some() {
+            return Err("audio track already attached".into());
+        }
+        let valid: Vec<&[u8]> = packets.iter().filter(|p| !p.is_empty()).map(|p| p.as_slice()).collect();
+        if valid.is_empty() {
+            return Ok(false);
+        }
+        if config.sample_rate == 0 || config.channels == 0 || config.frame_samples == 0 {
+            return Err("invalid audio config".into());
+        }
+        let data_start = self
+            .file
+            .stream_position()
+            .map_err(|e| format!("audio position: {e}"))?;
+        let mut sizes = Vec::with_capacity(valid.len());
+        for packet in valid {
+            if packet.len() > u32::MAX as usize {
+                return Err("AAC packet too large".into());
+            }
+            self.file
+                .write_all(packet)
+                .map_err(|e| format!("write audio sample: {e}"))?;
+            sizes.push(packet.len() as u32);
+        }
+        self.audio = Some(AudioTrack {
+            config,
+            data_start,
+            sizes,
+        });
+        Ok(true)
     }
 
     /// Push one Annex B access unit. Returns true if it produced a video
@@ -222,6 +293,19 @@ impl Mp4Writer {
             .map_err(|e| format!("final position: {e}"))?;
         let keyframes = self.samples.iter().filter(|s| s.keyframe).count();
         let duration_ms = (self.samples.len() as u64 * 1000) / self.fps as u64;
+        let audio = self.audio.as_ref().map(|track| {
+            let frames = track.sizes.len();
+            let duration_ms = (frames as u64 * track.config.frame_samples as u64 * 1000
+                / track.config.sample_rate as u64)
+                .max(1);
+            AudioSummary {
+                codec: "aac-lc".to_string(),
+                sample_rate: track.config.sample_rate,
+                channels: track.config.channels,
+                frames,
+                duration_ms,
+            }
+        });
         self.finished = true;
         Ok(Mp4Summary {
             path: self.path.to_string_lossy().into_owned(),
@@ -234,6 +318,9 @@ impl Mp4Writer {
             fps: self.fps,
             codec: self.codec.as_str().to_string(),
             duration_ms,
+            audio,
+            audio_error: None,
+            beauty_baked: false,
         })
     }
 
@@ -242,6 +329,16 @@ impl Mp4Writer {
         let movie_timescale = 1000u32;
         let duration_ms =
             ((self.samples.len() as u64 * 1000) / self.fps as u64).min(u32::MAX as u64) as u32;
+        let audio_duration_ms = self
+            .audio
+            .as_ref()
+            .map(|track| {
+                (track.sizes.len() as u64 * track.config.frame_samples as u64 * 1000
+                    / track.config.sample_rate as u64) as u32
+            })
+            .unwrap_or(0);
+        let movie_duration_ms = duration_ms.max(audio_duration_ms);
+        let audio_present = self.audio.as_ref().is_some_and(|t| !t.sizes.is_empty());
         let media_timescale = (self.fps as u32) * 1000;
         let sample_delta = 1000u32;
         let media_duration =
@@ -253,7 +350,7 @@ impl Mp4Writer {
             p.extend_from_slice(&0u32.to_be_bytes()); // creation
             p.extend_from_slice(&0u32.to_be_bytes()); // modification
             p.extend_from_slice(&movie_timescale.to_be_bytes());
-            p.extend_from_slice(&duration_ms.to_be_bytes());
+            p.extend_from_slice(&movie_duration_ms.to_be_bytes());
             p.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
             p.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
             p.extend_from_slice(&[0u8; 10]);
@@ -261,7 +358,7 @@ impl Mp4Writer {
                 p.extend_from_slice(&v.to_be_bytes());
             }
             p.extend_from_slice(&[0u8; 24]);
-            p.extend_from_slice(&2u32.to_be_bytes()); // next track ID
+            p.extend_from_slice(&(if audio_present { 3u32 } else { 2u32 }).to_be_bytes());
             p
         });
 
@@ -452,10 +549,209 @@ impl Mp4Writer {
         let mut moov_payload = Vec::new();
         moov_payload.extend_from_slice(&mvhd);
         moov_payload.extend_from_slice(&trak);
+        if let Some(audio) = &self.audio {
+            if !audio.sizes.is_empty() {
+                moov_payload.extend_from_slice(&build_audio_trak(audio, audio_duration_ms)?);
+            }
+        }
         let mut moov = Vec::new();
         box_(&mut moov, b"moov", &moov_payload);
         Ok(moov)
     }
+}
+
+fn build_audio_trak(track: &AudioTrack, duration_ms: u32) -> Result<Vec<u8>, String> {
+    let frames = track.sizes.len() as u32;
+    if frames == 0 {
+        return Err("empty audio track".into());
+    }
+    let media_duration = (frames as u64)
+        .saturating_mul(track.config.frame_samples as u64)
+        .min(u32::MAX as u64) as u32;
+    if track.data_start > u32::MAX as u64 {
+        return Err("MP4 audio offset exceeds 32-bit stco".into());
+    }
+    let mut tkhd = Vec::new();
+    full_box(&mut tkhd, b"tkhd", 0, 3, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&2u32.to_be_bytes()); // track ID
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&duration_ms.to_be_bytes());
+        p.extend_from_slice(&[0u8; 8]);
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
+        p.extend_from_slice(&0u16.to_be_bytes());
+        for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            p.extend_from_slice(&v.to_be_bytes());
+        }
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p
+    });
+    let mut mdhd = Vec::new();
+    full_box(&mut mdhd, b"mdhd", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&track.config.sample_rate.to_be_bytes());
+        p.extend_from_slice(&media_duration.to_be_bytes());
+        p.extend_from_slice(&0x55c4u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p
+    });
+    let mut hdlr = Vec::new();
+    full_box(&mut hdlr, b"hdlr", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(b"soun");
+        p.extend_from_slice(&[0u8; 12]);
+        p.extend_from_slice(b"SoundHandler\0");
+        p
+    });
+    let mut smhd = Vec::new();
+    full_box(&mut smhd, b"smhd", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p
+    });
+    let mut url = Vec::new();
+    full_box(&mut url, b"url ", 0, 1, Vec::new());
+    let mut dref = Vec::new();
+    full_box(&mut dref, b"dref", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&url);
+        p
+    });
+    let mut dinf = Vec::new();
+    box_(&mut dinf, b"dinf", &dref);
+    let sample_entry = build_audio_sample_entry(&track.config);
+    let mut stsd = Vec::new();
+    full_box(&mut stsd, b"stsd", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&sample_entry);
+        p
+    });
+    let mut stts = Vec::new();
+    full_box(&mut stts, b"stts", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&frames.to_be_bytes());
+        p.extend_from_slice(&track.config.frame_samples.to_be_bytes());
+        p
+    });
+    let mut stsc = Vec::new();
+    full_box(&mut stsc, b"stsc", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&frames.to_be_bytes());
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p
+    });
+    let mut stsz = Vec::new();
+    full_box(&mut stsz, b"stsz", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_be_bytes());
+        p.extend_from_slice(&frames.to_be_bytes());
+        for size in &track.sizes {
+            p.extend_from_slice(&size.to_be_bytes());
+        }
+        p
+    });
+    let mut stco = Vec::new();
+    full_box(&mut stco, b"stco", 0, 0, {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend_from_slice(&(track.data_start as u32).to_be_bytes());
+        p
+    });
+    let mut stbl = Vec::new();
+    stbl.extend_from_slice(&stsd);
+    stbl.extend_from_slice(&stts);
+    stbl.extend_from_slice(&stsc);
+    stbl.extend_from_slice(&stsz);
+    stbl.extend_from_slice(&stco);
+    let mut stbl_box = Vec::new();
+    box_(&mut stbl_box, b"stbl", &stbl);
+    let mut minf_payload = Vec::new();
+    minf_payload.extend_from_slice(&smhd);
+    minf_payload.extend_from_slice(&dinf);
+    minf_payload.extend_from_slice(&stbl_box);
+    let mut minf = Vec::new();
+    box_(&mut minf, b"minf", &minf_payload);
+    let mut mdia_payload = Vec::new();
+    mdia_payload.extend_from_slice(&mdhd);
+    mdia_payload.extend_from_slice(&hdlr);
+    mdia_payload.extend_from_slice(&minf);
+    let mut mdia = Vec::new();
+    box_(&mut mdia, b"mdia", &mdia_payload);
+    let mut trak_payload = Vec::new();
+    trak_payload.extend_from_slice(&tkhd);
+    trak_payload.extend_from_slice(&mdia);
+    let mut trak = Vec::new();
+    box_(&mut trak, b"trak", &trak_payload);
+    Ok(trak)
+}
+
+fn build_audio_sample_entry(config: &AudioConfig) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0u8; 6]);
+    payload.extend_from_slice(&1u16.to_be_bytes()); // data reference index
+    payload.extend_from_slice(&[0u8; 8]); // reserved
+    payload.extend_from_slice(&config.channels.to_be_bytes());
+    payload.extend_from_slice(&16u16.to_be_bytes()); // sample size
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    payload.extend_from_slice(&(config.sample_rate << 16).to_be_bytes());
+    payload.extend_from_slice(&build_esds(config));
+    let mut out = Vec::new();
+    box_(&mut out, b"mp4a", &payload);
+    out
+}
+
+fn build_esds(config: &AudioConfig) -> Vec<u8> {
+    let asc: &[u8] = if config.asc.is_empty() {
+        &[0x11, 0x90]
+    } else {
+        &config.asc
+    };
+    let mut dsi = Vec::new();
+    dsi.push(0x05);
+    dsi.push(asc.len() as u8);
+    dsi.extend_from_slice(asc);
+
+    let mut dcd_body = Vec::new();
+    dcd_body.push(0x40); // MPEG-4 Audio
+    dcd_body.push(0x15); // audio stream
+    dcd_body.extend_from_slice(&[0u8; 3]); // bufferSizeDB
+    dcd_body.extend_from_slice(&config.bitrate.to_be_bytes());
+    dcd_body.extend_from_slice(&config.bitrate.to_be_bytes());
+    dcd_body.extend_from_slice(&dsi);
+    let mut dcd = Vec::new();
+    dcd.push(0x04);
+    dcd.push(dcd_body.len() as u8);
+    dcd.extend_from_slice(&dcd_body);
+
+    let sl = [0x06u8, 0x01, 0x02];
+    let mut es_body = Vec::new();
+    es_body.extend_from_slice(&2u16.to_be_bytes()); // ES_ID
+    es_body.push(0); // flags
+    es_body.extend_from_slice(&dcd);
+    es_body.extend_from_slice(&sl);
+    let mut es = Vec::new();
+    es.push(0x03);
+    es.push(es_body.len() as u8);
+    es.extend_from_slice(&es_body);
+
+    let mut out = Vec::new();
+    full_box(&mut out, b"esds", 0, 0, es);
+    out
 }
 
 fn box_(out: &mut Vec<u8>, typ: &[u8; 4], payload: &[u8]) {

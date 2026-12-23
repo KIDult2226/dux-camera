@@ -7,22 +7,25 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **预览**：通过 Braun 相机服务打开 `ov02b10` / `ov13b10` / `sc820acs`，共享内存帧环读取 800×600 BGRA 预览；QML 插件 `DuxCamera` 用 `QtRhi` 直接上传纹理，不经过 QImage/CPU 拷贝。
 - **拍照**：请求 Braun JPEG，保存到 `~/Pictures/DuxCamera/IMG_*.jpg`，显示最近拍摄缩略图，点击缩略图打开 Dux 图库。
 - **硬件录像**：直接 V4L2 `/dev/video16`（Iris 编码器）状态化 M2M，NV12 输入 → H.264/HEVC，内置纯 Rust MP4 封装（ftyp/moov/mdat、PTS/DTS、样本表）。无 ffmpeg/GStreamer 子进程。保存到 `~/Videos/DuxCamera/VID_*.mp4`。
+- **录像音频**：默认从 PipeWire/PulseAudio 默认输入源采集 48 kHz 立体声（`libpulse-simple` 直接进程内采集），`libfdk-aac` 编码 AAC-LC 128 kbps，写入 MP4 第二轨（mp4a/esds）；设置面板可关闭（`recordAudio`，关闭后仅视频轨）；CLI `record` 默认带音频，可用 `--no-audio` 关闭。
 - **录像期间拍照**：支持录像中抓拍 JPEG（`camera.shoot` 与录像并行），状态机防止重复触发。
-- **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/图库刷新）、美颜面板（磨皮/美白/红润/滤镜）。
+- **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜）。
 - **GPU 美颜预览**：`quickshell/Common/Shaders/beauty.frag` → `beauty.frag.qsb`，单 pass 5×5 皮肤蒙版柔化、美白、红润、暖阳/清透滤镜；`beauty_enabled` 关闭或三项为 0 且原生滤镜时走零拷贝原始预览路径。
+- **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览 shader 相同的皮肤蒙版/9-tap 加权柔化/美白/红润/滤镜公式处理（`native/beauty.c`）；录像时在 BGRA→NV12 之前逐帧烘焙（800×600 30fps 实测 0 丢帧），CPU 复用线程局部蒙版缓冲。可直接回答“保存的照片/视频是否带美颜”。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
 
 ## 重要边界（当前迭代）
 
-- **美颜目前仅作用于实时预览**；保存的 JPEG 与录像仍是相机原始输出（未把 GPU 美颜烘焙到保存文件/视频）。下一阶段通过原厂闭源算法库或后端 shader 合成接入。
-- **录像目前是视频轨 MP4**，音频轨（WCD939x/PipeWire）尚未混入；HEVC/H.264 由 Iris 硬件编码，视频 30 fps。
-- **专业模式**当前复用自动拍照链路（未提供手动 ISO/快门/白平衡 UI）；夜景模式同样走拍照链路。
+- **专业/夜景模式**：Braun 服务当前协议仅有 `Open/Close/Focus/Zoom/Shoot/Release`，没有手动 ISO/快门/白平衡/曝光补偿或夜景多帧输入；因此专业/夜景模式仍复用自动拍照/录像链路，未伪造传感器手动参数。
+- **录像分辨率**：Braun 预览帧固定 800×600（sensor 1600×1200），当前 MP4 视频轨为 800×600@30fps；更高分辨率录像需要 Braun/ISP 提供更大帧或直接走 CamX/ISP 管线。
+- **美颜烘焙代价**：照片为 CPU 单张处理（1600×1200 级，几百毫秒内）；录像为 CPU 逐帧烘焙（800×600 30fps 实测无丢帧）；关闭美颜后退回原始链路，不做计算。
+- **录像音频同步**：音频与视频轨起点相差约几十毫秒（PulseAudio 首帧缓冲延迟），未写入 edit list 精确剪辑；播放器可正常播放。
 - **闭源算法库**：研究探测表明 ArcSoft、BST、Meishe 等 ARM64 原厂 `.so` 可在 glibc 下通过 ELF 版本改写 + bionic shim + 跳过静态构造函数加载；但 JNI/算法入口接线尚未集成到应用。详见 `docs/stock-algorithm-probe.md`。原厂 `.so` 与模型不随本仓库/包分发。
 - 本应用面向 Y900（aarch64）的 Braun 服务；其他机器无 `/dev/video16` 或 Braun 时只能查看 UI。
 
 ## 构建
 
-依赖：Rust ≤1.100（`cargo`）、Qt 6（Qt6Quick/Qt6Qml/Qt6Gui/Qt6Core，`moc`、`pkg-config`）、`libdux-qt-runtime.so.0` 运行时、`braun` 服务（实机运行）。
+依赖：Rust ≤1.100（`cargo`）、Qt 6（Qt6Quick/Qt6Qml/Qt6Gui/Qt6Core，`moc`、`pkg-config`）、`libdux-qt-runtime.so.0` 运行时、`braun` 服务（实机运行）、`libpulse`/`libpulse-simple`、`libfdk-aac`、`libturbojpeg`。
 
 ```sh
 # 1) Rust 后端
@@ -42,6 +45,10 @@ Arch 打包配方与 ARM64 源缓存流程见 `y900-local-pkgs/packages/dux-came
 - 二进制：`target/release/duxcamera`（aarch64，静态链接 libc/libgcc + QT runtime 动态加载）。
 - 后端硬件：`duxcamera list` 枚举 `sc820acs` / `ov13b10` / `ov02b10`；`photo` 生成可打开 JPEG；`record --seconds 3 --codec h264` 与 `hevc` 生成可解析 MP4，Iris 样本 0 丢帧；`enc-test` 通过 `/dev/video16`。
 - QML 端到端（真实 backend + 真实相机，offscreen 测试壳跑 `Camera.qml`/`Backend.qml`）：自动连接、打开 `ov02b10`、收到 800×600 预览帧；`Camera.shoot()`→`IMG_*.jpg`（550742 B）；`recording.start/stop`→3.5 s H.264 MP4 `VID_*.mp4`（3940583 B，105 样本，30 fps，0 丢帧）。
+- 音频+美颜后端实测（真实 backend、相机、Iris、PulseAudio、libfdk-aac、libjpeg-turbo，2026-12-23 迭代）：
+  - 照片：raw `890992 B` 对比美颜烘焙 `507299 B`（同为 1600×1200，同一 JPEG 量化表，像素均值差 R/G/B `8.14/5.66/10.65`；美颜照片事件 `beauty:true`，raw `beauty:false`）。
+  - 录像：`recording.start` 带 `audio:true` + `beauty:{enabled:true,smooth:45,whiten:30,rosy:25,filter:"natural"}` → 3.233 s、97 帧 H.264 800×600@30fps、0 丢帧、`beauty:true`；MP4 第二轨为 AAC-LC 48 kHz stereo 128 kbps、148 帧、3.157 s；`ffprobe` 识别 `aac (LC)`；`volumedetect` mean `-44.1 dB` / max `-11.4 dB`。
+  - HEVC+音频 CLI：2.033 s、61 帧 HEVC Main + 91 帧 AAC；`--no-audio`：1.033 s 仅 H.264 视频轨。
 - 布局截图（offscreen 软件渲染真实 QML + 合成帧）：主界面、美颜面板、设置面板均验证加载；GPU Shader 路径需在真实 Wayland/GPU 窗口显示时渲染（软件 offscreen 无 ShaderEffect）。
 - 原厂库直接加载探测：`libarcsoft_hdr_detection.so`、`libbst_singlebokeh.so`、`libbst_ai_scene_jni.so`、`libjniBstFilter.so`、`libBSTDSLR.so`、`libNvEffectSdkCore.so` 均在 glibc + 改版本 + 跳构造后 `dlopen` 成功（probe_rc=0）；具体 API/JNI 接线见 `docs/stock-algorithm-probe.md`。
 
@@ -49,6 +56,8 @@ Arch 打包配方与 ARM64 源缓存流程见 `y900-local-pkgs/packages/dux-came
 
 - `src/`：Rust backend（Braun 协议、共享帧环、V4L2 Iris 编码、MP4、Unix socket JSON 协议）、CLI。
 - `native/iris_enc.c`：V4L2 M2M 硬件编码 C 封装。
+- `native/audio_enc.c`：PulseAudio/PipeWire 采集 + FDK AAC-LC 编码 C 封装。
+- `native/beauty.c`：与预览 shader 同公式的 CPU 美颜烘焙 + turbojpeg JPEG 读写。
 - `plugins/duxcameraplugin/`：Qt Quick `CameraPreview` 插件（QtRhi/QSG 纹理节点）。
 - `quickshell/`：QML UI、服务单例、主题/设置、shader。
 - `dux-qml-common/`：Dux QML 公共组件子模块（MIT）。

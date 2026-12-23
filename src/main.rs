@@ -1,3 +1,5 @@
+mod audio;
+mod beauty;
 mod backend;
 mod braun_client;
 mod braun_proto;
@@ -440,7 +442,7 @@ fn take_photo(camera: &str, output: &Path) -> Result<Value, String> {
 
 fn cmd_record(args: &[String]) -> i32 {
     if args.len() < 2 {
-        eprintln!("usage: duxcamera record CAMERA OUTPUT.mp4 [--seconds N] [--codec h264|hevc]");
+        eprintln!("usage: duxcamera record CAMERA OUTPUT.mp4 [--seconds N] [--codec h264|hevc] [--no-audio]");
         return 2;
     }
     let camera = &args[0];
@@ -452,7 +454,8 @@ fn cmd_record(args: &[String]) -> i32 {
     let fps = flag_usize(args, "--fps").unwrap_or(30);
     let bitrate = flag_usize(args, "--bitrate").unwrap_or(8_000_000);
     let warmup = flag_usize(args, "--warmup").unwrap_or(15);
-    match record_camera(camera, &output, codec, fps, bitrate, seconds, warmup) {
+    let audio = !args.iter().any(|arg| arg == "--no-audio");
+    match record_camera(camera, &output, codec, fps, bitrate, seconds, warmup, audio) {
         Ok(value) => {
             println!("{}", serde_json::to_string_pretty(&value).unwrap());
             0
@@ -473,6 +476,7 @@ fn record_camera(
     bitrate: usize,
     seconds: f32,
     warmup: usize,
+    audio: bool,
 ) -> Result<Value, String> {
     let mut session = braun_client::open_camera(camera)?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -510,7 +514,15 @@ fn record_camera(
                     let _ = session.send(&Request::Release(slot), &[]);
                     frames_seen += 1;
                     if frames_seen == warmup + 1 && copy.is_some() {
-                        let rec = Recorder::start(output.to_path_buf(), codec, fps, bitrate, fps);
+                        let rec = Recorder::start(
+                            output.to_path_buf(),
+                            codec,
+                            fps,
+                            bitrate,
+                            fps,
+                            audio,
+                            None,
+                        );
                         recorder = Some(rec);
                         recording_start = Some(Instant::now());
                     }
@@ -549,6 +561,15 @@ fn record_camera(
         "fps": summary.fps,
         "codec": summary.codec,
         "duration_ms": summary.duration_ms,
+        "audio": summary.audio.as_ref().map(|a| json!({
+            "codec": a.codec,
+            "sample_rate": a.sample_rate,
+            "channels": a.channels,
+            "frames": a.frames,
+            "duration_ms": a.duration_ms,
+        })),
+        "audio_error": summary.audio_error,
+        "beauty": summary.beauty_baked,
         "dropped": dropped,
         "sensor": {"width": dims.0, "height": dims.1},
         "hardware_encoder": crate::recorder::encoder_device(),
