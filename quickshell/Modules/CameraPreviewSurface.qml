@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Window
 import qs.Common
@@ -5,6 +7,8 @@ import qs.Services
 import qs.DCommon.Common
 import DuxCamera 1.0
 
+// L0 Viewfinder surface. Preserves the zero-copy CameraPreview SHM pipeline
+// untouched while rendering lightweight corner-bracket face tracking reticles.
 Item {
     id: root
 
@@ -39,6 +43,7 @@ Item {
             }
         }
 
+        // Refined viewfinder corner brackets for detected faces (lightweight, zero shader cost).
         Item {
             id: faceOverlay
             x: previewFrame.x
@@ -51,17 +56,34 @@ Item {
 
             Repeater {
                 model: Camera.faceRects
-                Rectangle {
+                delegate: Item {
+                    id: faceBox
                     required property var modelData
+                    readonly property real tick: Math.max(10, Math.min(22, Math.min(width, height) * 0.22))
+                    readonly property color tickColor: Qt.rgba(1, 1, 1, 0.88)
                     x: modelData.x * faceOverlay.width
                     y: modelData.y * faceOverlay.height
                     width: modelData.w * faceOverlay.width
                     height: modelData.h * faceOverlay.height
-                    radius: 8
-                    color: "transparent"
-                    border.width: 2
-                    border.color: Theme.primary
-                    opacity: 0.95
+
+                    // Subtle translucent inner stroke
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 6
+                        color: "transparent"
+                        border.width: 1
+                        border.color: Qt.rgba(1, 1, 1, 0.16)
+                    }
+
+                    // Four precision corner ticks
+                    Rectangle { x: 0; y: 0; width: faceBox.tick; height: 2; radius: 1; color: faceBox.tickColor }
+                    Rectangle { x: 0; y: 0; width: 2; height: faceBox.tick; radius: 1; color: faceBox.tickColor }
+                    Rectangle { anchors.right: parent.right; y: 0; width: faceBox.tick; height: 2; radius: 1; color: faceBox.tickColor }
+                    Rectangle { anchors.right: parent.right; y: 0; width: 2; height: faceBox.tick; radius: 1; color: faceBox.tickColor }
+                    Rectangle { x: 0; anchors.bottom: parent.bottom; width: faceBox.tick; height: 2; radius: 1; color: faceBox.tickColor }
+                    Rectangle { x: 0; anchors.bottom: parent.bottom; width: 2; height: faceBox.tick; radius: 1; color: faceBox.tickColor }
+                    Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: faceBox.tick; height: 2; radius: 1; color: faceBox.tickColor }
+                    Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: 2; height: faceBox.tick; radius: 1; color: faceBox.tickColor }
                 }
             }
         }
