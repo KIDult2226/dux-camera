@@ -150,6 +150,26 @@ TestCase {
         compare(Camera.focusStatusText, "对焦失败");
     }
 
+    function test_video_shutter_toggles_recording() {
+        reset();
+        Camera.streaming = true;
+        Camera.opening = false;
+        Camera.previewWidth = 1402;
+        Camera.previewHeight = 1040;
+        Camera.mode = "video";
+        Camera.shoot();
+        let start = Backend.takeCall("recording.start");
+        verify(start, "video shutter must start recording");
+        start.callback({ "path": "/tmp/Videos/VID_test.mp4", "codec": "hevc", "device": "/dev/video16", "audio": true });
+        compare(Camera.recording, true);
+        // The same shutter / Space shortcut must stop an active recording.
+        Camera.shoot();
+        let stop = Backend.takeCall("recording.stop");
+        verify(stop, "video shutter must stop an active recording");
+        stop.callback({ "path": "/tmp/Videos/VID_test.mp4", "samples": 60 });
+        compare(Camera.recording, false);
+    }
+
     function test_focus_done_event_reports_braun_completion() {
         reset();
         Camera.streaming = true;

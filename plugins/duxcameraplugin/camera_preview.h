@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QImage>
+#include <QMutex>
 #include <QQuickItem>
 
 class CameraPreview : public QQuickItem {
@@ -24,12 +26,15 @@ protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
 
 private:
-    bool openMapping();
-    void closeMapping();
-    bool readFrame(QImage &image);
+    bool openMappingLocked();
+    void closeMappingLocked();
+    quint64 readFrameLocked();
 
+    mutable QMutex m_mutex;
     QString m_path;
     quint64 m_frameSeq = 0;
     unsigned char *m_mapping = nullptr;
     qsizetype m_mappingSize = 0;
+    QImage m_frame;
+    quint64 m_uploadedSeq = 0;
 };

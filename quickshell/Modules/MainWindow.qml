@@ -126,7 +126,9 @@ FloatingWindow {
 
     WindowBlur {
         targetWindow: window
-        blurEnabled: Theme.translucentWindows
+        // The live viewfinder fills the window; compositor blur behind it is
+        // wasted GPU work and hurts preview frame pacing on Y900.
+        blurEnabled: Theme.translucentWindows && !Camera.streaming
         blurWidth: window.width
         blurHeight: window.height
     }

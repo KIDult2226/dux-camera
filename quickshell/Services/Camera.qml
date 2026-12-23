@@ -231,6 +231,22 @@ Singleton {
         Backend.subscribe("photo.captured", _data => {
             root.photoBusy = true;
         });
+        Backend.subscribe("recording.saved", data => {
+            root.recording = false;
+            root.recordingBusy = false;
+            if (data && data.path) {
+                root.videoSummary = data;
+                root.lastVideoPath = data.path;
+                root.lastThumbPath = data.path;
+            }
+        });
+        Backend.subscribe("recording.failed", data => {
+            root.recording = false;
+            root.recordingBusy = false;
+            const err = data && data.error ? String(data.error) : "录像失败";
+            root.errorMessage = err;
+            root.toast(err);
+        });
         Backend.subscribe("photo.saved", data => {
             root.photoBusy = false;
             if (data && data.path) {
@@ -508,12 +524,17 @@ Singleton {
     }
 
     function shoot() {
-        if (root.photoBusy || root.recording || root.opening || !root.streaming)
+        if (root.opening || !root.streaming)
             return;
+        // In video mode the shutter toggles recording, including stopping an
+        // active recording; the old recording guard above it made stop
+        // unreachable from the shutter and keyboard shortcut.
         if (root.mode === "video") {
             root.toggleRecording();
             return;
         }
+        if (root.photoBusy || root.recording)
+            return;
         root.photoBusy = true;
         const bokeh = !root.compareOriginal && root.mode === "portrait" && SettingsData.stockBokeh;
         Backend.call("camera.shoot", {

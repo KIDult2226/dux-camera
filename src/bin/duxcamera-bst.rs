@@ -766,6 +766,8 @@ fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
         .and_then(|_| stdout.flush())
         .map_err(|e| format!("write ready: {e}"))?;
     let mut stdin = io::stdin().lock();
+    let mut cached_faces: Vec<face_haar::FaceBox> = Vec::new();
+    let mut frame_no: u64 = 0;
     let result = (|| -> Result<(), String> {
         loop {
             let mut header = [0u8; 16];
@@ -785,9 +787,17 @@ fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
             let mut frame = vec![0u8; frame_len];
             read_exact_or_eof(&mut stdin, &mut frame)
                 .map_err(|e| format!("read frame: {e}"))?;
-            let faces = face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+            // Haar face search dominates live bokeh cost in face-less
+            // scenes. Reuse the detected boxes for three frames; the
+            // expensive core pass still runs on every current frame when a
+            // face is present.
+            if frame_no % 3 == 0 {
+                cached_faces =
+                    face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+            }
+            frame_no += 1;
             let mut face_rects: Vec<c_int> = Vec::new();
-            for face in faces.iter().take(8) {
+            for face in cached_faces.iter().take(8) {
                 face_rects.extend_from_slice(&[face.x, face.y, face.w, face.h]);
             }
             let face_num = (face_rects.len() / 4) as c_int;

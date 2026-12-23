@@ -8,7 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 use serde_json::{json, Value};
 
@@ -776,6 +778,10 @@ impl BstWorker {
 pub struct LiveStockProcessor {
     filter: Option<BstWorker>,
     bokeh: Option<BstWorker>,
+    /// The first mode switch that requests bokeh must not block the camera
+    /// thread while serve-bokeh loads its model and cascade; spawn it on a
+    /// helper thread and start filtering once ready.
+    bokeh_spawn: Option<Receiver<Result<BstWorker, String>>>,
     filter_error: Option<String>,
     bokeh_error: Option<String>,
 }
@@ -791,6 +797,7 @@ impl LiveStockProcessor {
         Self {
             filter: None,
             bokeh: None,
+            bokeh_spawn: None,
             filter_error: None,
             bokeh_error: None,
         }
@@ -811,6 +818,7 @@ impl LiveStockProcessor {
         }
         if !effects.bokeh {
             self.bokeh = None;
+            self.bokeh_spawn = None;
             self.bokeh_error = None;
         }
         let beauty_active = effects.beauty.is_some();
@@ -837,13 +845,27 @@ impl LiveStockProcessor {
         if filter_no.is_none() && !effects.bokeh {
             return changed;
         }
-        let (w, h, mut nv12) = crate::nv12::bgra_to_nv12(bgra, width, height);
-        if w != width || h != height {
-            return changed;
-        }
-        let mut changed_stock = false;
-        if effects.bokeh {
-            if self.bokeh.is_none() && self.bokeh_error.is_none() {
+        if effects.bokeh && self.bokeh.is_none() && self.bokeh_error.is_none() {
+            if let Some(rx) = self.bokeh_spawn.as_ref() {
+                match rx.try_recv() {
+                    Ok(Ok(worker)) => {
+                        self.bokeh = Some(worker);
+                        self.bokeh_spawn = None;
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("duxcamera live bokeh unavailable: {error}");
+                        self.bokeh_error = Some(error);
+                        self.bokeh_spawn = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        let error = "bokeh helper spawn thread exited".to_string();
+                        eprintln!("duxcamera live bokeh unavailable: {error}");
+                        self.bokeh_error = Some(error);
+                        self.bokeh_spawn = None;
+                    }
+                }
+            } else {
                 let args = vec![
                     "--frame-type".into(),
                     "1".into(),
@@ -857,14 +879,34 @@ impl LiveStockProcessor {
                     "--init-entries".into(),
                     "safe".into(),
                 ];
-                match BstWorker::spawn("serve-bokeh", &args, &[]) {
-                    Ok(worker) => self.bokeh = Some(worker),
+                let (tx, rx) = mpsc::channel();
+                let spawned = thread::Builder::new()
+                    .name("duxcamera-bokeh-spawn".into())
+                    .spawn(move || {
+                        let _ = tx.send(BstWorker::spawn("serve-bokeh", &args, &[]));
+                    });
+                match spawned {
+                    Ok(_) => self.bokeh_spawn = Some(rx),
                     Err(error) => {
+                        let error = format!("spawn bokeh helper thread: {error}");
                         eprintln!("duxcamera live bokeh unavailable: {error}");
                         self.bokeh_error = Some(error);
                     }
                 }
             }
+        }
+        // Wait for the bokeh worker off the camera thread while still
+        // applying filters; skip NV12 conversion entirely when neither is
+        // active yet.
+        if filter_no.is_none() && self.bokeh.is_none() {
+            return changed;
+        }
+        let (w, h, mut nv12) = crate::nv12::bgra_to_nv12(bgra, width, height);
+        if w != width || h != height {
+            return changed;
+        }
+        let mut changed_stock = false;
+        if effects.bokeh {
             let mut failure = None;
             if let Some(worker) = self.bokeh.as_mut() {
                 match worker.bokeh_frame(&mut nv12, width as u32, height as u32, 50, 0) {
