@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/iris_enc.c");
     println!("cargo:rerun-if-changed=native/audio_enc.c");
     println!("cargo:rerun-if-changed=native/beauty.c");
+    println!("cargo:rerun-if-changed=native/v4l2out.c");
     cc::Build::new()
         .file("native/iris_enc.c")
         .file("native/audio_enc.c")
@@ -12,6 +13,7 @@ fn main() {
         .compile("iris_enc");
     cc::Build::new()
         .file("native/beauty.c")
+        .file("native/v4l2out.c")
         .flag_if_supported("-std=c11")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")

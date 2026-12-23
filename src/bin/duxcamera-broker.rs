@@ -16,14 +16,14 @@ mod braun_proto;
 mod beauty;
 
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue, Value};
@@ -352,6 +352,11 @@ impl Broker {
             .name("broker-hw-reader".into())
             .spawn(move || reader.hardware_reader())
             .map_err(|e| format!("spawn hardware reader: {e}"))?;
+        let v4l2 = broker.clone();
+        thread::Builder::new()
+            .name("broker-v4l2-loop".into())
+            .spawn(move || v4l2.v4l2_loop())
+            .map_err(|e| format!("spawn v4l2 loop: {e}"))?;
         Ok(broker)
     }
 
@@ -861,6 +866,245 @@ impl Broker {
         }
     }
 
+    fn start_client_session(self: &Arc<Self>, server: OwnedFd) {
+        let broker = self.clone();
+        let id = broker.next_client_id();
+        let _ = thread::Builder::new()
+            .name("broker-client".into())
+            .spawn(move || {
+                let client = Arc::new(Client {
+                    id,
+                    fd: server,
+                    write_lock: Mutex::new(()),
+                    inner: Mutex::new(ClientInner {
+                        camera: None,
+                        slots: None,
+                        beauty: None,
+                    }),
+                });
+                broker.handle_client(client);
+            });
+    }
+
+    fn internal_session(self: &Arc<Self>) -> Result<OwnedFd, String> {
+        let (broker_end, client_end) =
+            braun_proto::pair().map_err(|e| format!("socketpair: {e}"))?;
+        self.start_client_session(broker_end);
+        Ok(client_end)
+    }
+
+    fn v4l2_loop(self: Arc<Self>) {
+        let device = std::env::var("Y900_V4L2_DEVICE").unwrap_or_else(|_| "/dev/video42".into());
+        let camera = std::env::var("Y900_V4L2_CAMERA").unwrap_or_else(|_| "sc820acs".into());
+        let out_w: usize = std::env::var("Y900_V4L2_WIDTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1280);
+        let out_h: usize = std::env::var("Y900_V4L2_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(720);
+        let v4l2_name = Path::new(&device)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video42".into());
+        let sysfs = PathBuf::from("/sys/devices/virtual/video4linux").join(v4l2_name);
+        let c_device = match CString::new(device.clone()) {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        let mut fd: c_int = -1;
+        let mut worker: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
+        loop {
+            if fd < 0 {
+                let opened = unsafe {
+                    dx_v4l2_writer_open(c_device.as_ptr(), out_w as c_int, out_h as c_int)
+                };
+                if opened >= 0 {
+                    let black = vec![16u8; out_w * out_h * 2];
+                    let rc = unsafe {
+                        dx_v4l2_writer_write(opened, black.as_ptr().cast(), black.len() as c_int)
+                    };
+                    if rc == 0 {
+                        fd = opened;
+                        eprintln!("y900-camera-broker: v4l2 writer ready on {device} {out_w}x{out_h} YUYV");
+                    } else {
+                        eprintln!("y900-camera-broker: v4l2 prime write failed: {rc}");
+                        unsafe { libc::close(opened) };
+                    }
+                }
+            }
+            if fd >= 0 {
+                let streaming = sysfs_attr(&sysfs, "capture_streaming").unwrap_or(0);
+                let want = streaming > 0;
+                if want && worker.is_none() {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let broker = self.clone();
+                    let stop_worker = stop.clone();
+                    let camera_worker = camera.clone();
+                    let joined = thread::Builder::new()
+                        .name("broker-v4l2".into())
+                        .spawn(move || {
+                            broker.v4l2_worker(fd, out_w, out_h, &camera_worker, stop_worker);
+                        });
+                    if let Ok(join) = joined {
+                        worker = Some((stop, join));
+                    }
+                } else if !want {
+                    if let Some((stop, join)) = worker.take() {
+                        stop.store(true, Ordering::Relaxed);
+                        let _ = join.join();
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn v4l2_worker(
+        self: &Arc<Self>,
+        v4l2_fd: c_int,
+        out_w: usize,
+        out_h: usize,
+        camera: &str,
+        stop: Arc<AtomicBool>,
+    ) {
+        let session = match self.internal_session() {
+            Ok(fd) => fd,
+            Err(error) => {
+                eprintln!("y900-camera-broker: v4l2 session failed: {error}");
+                return;
+            }
+        };
+        let session_fd = session.as_raw_fd();
+        if let Err(error) = braun_proto::send(
+            session_fd,
+            &Request::Open(camera.to_string()).encode(),
+            &[],
+        ) {
+            eprintln!("y900-camera-broker: v4l2 open request failed: {error}");
+            return;
+        }
+        let mut shared: Option<(Shared, usize)> = None;
+        let mut src_w = 0usize;
+        let mut src_h = 0usize;
+        let mut cols: Vec<(usize, u32)> = Vec::new();
+        let mut rows: Vec<(usize, u32)> = Vec::new();
+        let mut out_frame: Vec<u8> = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: session_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc <= 0 {
+                continue;
+            }
+            let reply = match braun_proto::recv(session_fd, false) {
+                Ok(Some((bytes, fds))) => (Reply::decode(&bytes), fds),
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let (Some(reply), fds) = reply else {
+                continue;
+            };
+            match reply {
+                Reply::Opened {
+                    width,
+                    height,
+                    slots,
+                    slot_bytes,
+                    ..
+                } => {
+                    let Some(frame_fd) = fds.into_iter().next() else {
+                        break;
+                    };
+                    let length = slots as usize * slot_bytes as usize;
+                    if let Ok(mapping) = Shared::open(frame_fd, length) {
+                        shared = Some((mapping, slot_bytes as usize));
+                        src_w = width as usize;
+                        src_h = height as usize;
+                        let sw = src_w as f32;
+                        let sh = src_h as f32;
+                        let target_aspect = out_w as f32 / out_h as f32;
+                        let source_aspect = sw / sh;
+                        let (left, top, seen_x, seen_y) = if source_aspect > target_aspect {
+                            let seen = (sh * target_aspect) as usize;
+                            ((src_w - seen) / 2, 0, seen, src_h)
+                        } else {
+                            let seen = (sw / target_aspect) as usize;
+                            (0, (src_h - seen) / 2, src_w, seen)
+                        };
+                        cols = axis_samples(out_w, left, seen_x, src_w);
+                        rows = axis_samples(out_h, top, seen_y, src_h);
+                        out_frame = vec![0u8; out_w * out_h * 2];
+                    } else {
+                        break;
+                    }
+                }
+                Reply::Frame {
+                    slot,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let Some((mapping, slot_bytes)) = shared.as_ref() else {
+                        let _ = braun_proto::send(
+                            session_fd,
+                            &Request::Release(slot).encode(),
+                            &[],
+                        );
+                        continue;
+                    };
+                    let length = width as usize * height as usize * 4;
+                    let pixel_bytes = if length <= *slot_bytes {
+                        mapping
+                            .read(slot as usize * slot_bytes, length)
+                            .map(|frame| {
+                                bgra_to_yuy2_center_crop(
+                                    frame,
+                                    src_w,
+                                    src_h,
+                                    out_w,
+                                    out_h,
+                                    &cols,
+                                    &rows,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    let _ = braun_proto::send(
+                        session_fd,
+                        &Request::Release(slot).encode(),
+                        &[],
+                    );
+                    if let Some(frame) = pixel_bytes {
+                        out_frame.copy_from_slice(&frame);
+                        let rc = unsafe {
+                            dx_v4l2_writer_write(
+                                v4l2_fd,
+                                out_frame.as_ptr().cast(),
+                                out_frame.len() as c_int,
+                            )
+                        };
+                        if rc != 0 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+                Reply::Failed(0, error) => {
+                    eprintln!("y900-camera-broker: v4l2 camera failed: {error}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = braun_proto::send(session_fd, &Request::Close.encode(), &[]);
+        drop(session);
+    }
+
     fn handle_client(self: Arc<Self>, client: Arc<Client>) {
         loop {
             let (bytes, fds) = match braun_proto::recv(client.fd.as_raw_fd(), true) {
@@ -1002,6 +1246,83 @@ fn write_fd(fd: RawFd, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+extern "C" {
+    fn dx_v4l2_writer_open(path: *const c_char, width: c_int, height: c_int) -> c_int;
+    fn dx_v4l2_writer_write(fd: c_int, data: *const c_void, length: c_int) -> c_int;
+}
+
+fn sysfs_attr(path: &Path, name: &str) -> Option<u32> {
+    std::fs::read_to_string(path.join(name))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+}
+
+fn axis_samples(out_len: usize, src_start: usize, src_len: usize, limit: usize) -> Vec<(usize, u32)> {
+    let scale = src_len as f32 / out_len as f32;
+    (0..out_len)
+        .map(|index| {
+            let at = ((index as f32 + 0.5) * scale - 0.5).max(0.0);
+            let whole = at.floor();
+            let first = (src_start + whole as usize).min(limit.saturating_sub(1));
+            let weight = ((at - whole) * 256.0) as u32;
+            (first, weight)
+        })
+        .collect()
+}
+
+fn bgra_to_yuy2_center_crop(
+    bgra: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    cols: &[(usize, u32)],
+    rows: &[(usize, u32)],
+) -> Vec<u8> {
+    let mut out = vec![0u8; dw * dh * 2];
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || bgra.len() < sw * sh * 4 {
+        return out;
+    }
+    let sample = |x: usize, y: usize| -> (i32, i32, i32) {
+        let (x0, wx) = cols[x];
+        let (y0, wy) = rows[y];
+        let x1 = (x0 + 1).min(sw - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let i00 = (y0 * sw + x0) * 4;
+        let i10 = (y0 * sw + x1) * 4;
+        let i01 = (y1 * sw + x0) * 4;
+        let i11 = (y1 * sw + x1) * 4;
+        let mut rgb = [0i32; 3];
+        for ch in 0..3 {
+            let idx = 2 - ch; // BGRA: blue first
+            let top = bgra[i00 + idx] as i32 * (256 - wx as i32) + bgra[i10 + idx] as i32 * wx as i32;
+            let bottom = bgra[i01 + idx] as i32 * (256 - wx as i32) + bgra[i11 + idx] as i32 * wx as i32;
+            rgb[ch] = (top * (256 - wy as i32) + bottom * wy as i32 + (1 << 15)) >> 16;
+        }
+        (rgb[0], rgb[1], rgb[2])
+    };
+    for y in 0..dh {
+        let row = &mut out[y * dw * 2..(y + 1) * dw * 2];
+        for x in (0..dw).step_by(2) {
+            let (r0, g0, b0) = sample(x, y);
+            let (r1, g1, b1) = if x + 1 < dw { sample(x + 1, y) } else { (r0, g0, b0) };
+            let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8).clamp(0, 255) as u8;
+            let y1 = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8).clamp(0, 255) as u8;
+            let r = (r0 + r1) / 2;
+            let g = (g0 + g1) / 2;
+            let b = (b0 + b1) / 2;
+            let u = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let v = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let at = x * 2;
+            row[at] = y0;
+            row[at + 1] = u;
+            row[at + 2] = y1;
+            row[at + 3] = v;
+        }
+    }
+    out
+}
+
 fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
     value
         .into()
@@ -1018,24 +1339,7 @@ impl BraunService {
     async fn connect(&self) -> fdo::Result<ZOwnedFd> {
         let (server, client) =
             braun_proto::pair().map_err(|error| fdo::Error::Failed(error.to_string()))?;
-        let broker = self.broker.clone();
-        thread::Builder::new()
-            .name("broker-client".into())
-            .spawn(move || {
-                let id = broker.next_client_id();
-                let client = Arc::new(Client {
-                    id,
-                    fd: client,
-                    write_lock: Mutex::new(()),
-                    inner: Mutex::new(ClientInner {
-                        camera: None,
-                        slots: None,
-                        beauty: None,
-                    }),
-                });
-                broker.handle_client(client);
-            })
-            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+        self.broker.clone().start_client_session(client);
         Ok(server.into())
     }
 
