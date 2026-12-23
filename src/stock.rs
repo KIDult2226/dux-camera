@@ -123,6 +123,7 @@ pub fn bst_available() -> (bool, String) {
         "bstsinglebokeh/bst_aibokeh.cfg",
         "bstsinglebokeh/BSTAI_still",
         "bstai/control_param_DSLR_test_encode.txt",
+        "face.xml",
     ];
     for name in required_assets {
         if !assets.join(name).is_file() {
@@ -280,6 +281,8 @@ pub fn bst_bokeh_nv12(
         "0".into(),
         "--blur-level".into(),
         blur_level.min(100).to_string(),
+        "--face-cascade".into(),
+        bst_assets_dir().join("face.xml").to_string_lossy().into_owned(),
         "--init-entries".into(),
         "safe".into(),
     ];
@@ -316,6 +319,29 @@ pub fn process_photo_stock(
             crate::beauty::jpeg_to_nv12_file(&path_string, &input_string)?;
         let mut current = input.clone();
         let mut current_string = input_string.clone();
+        // Run face detection/bokeh on the original still first: the stock
+        // filter can shift tone enough to create Haar false positives.
+        if bokeh {
+            match bst_bokeh_nv12(&current, &bokeh_out, width, height, 50) {
+                Ok(value) => {
+                    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
+                    let faces = value.get("faces").and_then(Value::as_i64).unwrap_or(0);
+                    if ret == 0 && faces > 0 {
+                        outcome.bokeh_applied = true;
+                        outcome.bokeh_face_found = true;
+                        current = bokeh_out.clone();
+                        current_string = bokeh_string.clone();
+                    } else if ret == 0 {
+                        outcome.errors.push("BST 虚化未检测到有效人脸，保留原图".into());
+                    } else if ret == -100 {
+                        outcome.errors.push("BST 虚化未检测到人脸，保留原图".into());
+                    } else {
+                        outcome.errors.push(format!("BST 虚化返回 {ret}"));
+                    }
+                }
+                Err(error) => outcome.errors.push(error),
+            }
+        }
         if let Some(filter_no) = filter_no {
             match bst_filter_nv12(
                 &current,
@@ -330,24 +356,6 @@ pub fn process_photo_stock(
                     outcome.filter_applied = true;
                     current = work.clone();
                     current_string = work_string.clone();
-                }
-                Err(error) => outcome.errors.push(error),
-            }
-        }
-        if bokeh {
-            match bst_bokeh_nv12(&current, &bokeh_out, width, height, 50) {
-                Ok(value) => {
-                    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
-                    if ret == 0 {
-                        outcome.bokeh_applied = true;
-                        outcome.bokeh_face_found = true;
-                        current = bokeh_out.clone();
-                        current_string = bokeh_string.clone();
-                    } else if ret == -100 {
-                        outcome.errors.push("BST 虚化未检测到人脸，保留原图".into());
-                    } else {
-                        outcome.errors.push(format!("BST 虚化返回 {ret}"));
-                    }
                 }
                 Err(error) => outcome.errors.push(error),
             }
@@ -758,6 +766,7 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
         "BSTSWAD_Calib.bin",
         "BSTSWADParamList.cfg",
         "bst_filter_config.cfg",
+        "face.xml",
     ] {
         let from = if assets_src.join(name).is_file() {
             assets_src.join(name)

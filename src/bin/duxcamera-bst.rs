@@ -6,7 +6,8 @@
 //! Usage:
 //!   duxcamera-bst bokeh --lib-dir DIR --assets-dir DIR --width W --height H \
 //!       --input in.nv12 --output out.nv12 [--frame-type 0] [--camera-id 0] \
-//!       [--face-num 0] [--blur-level 50]
+//!       [--blur-level 50] [--rotation 0] [--face-rect x,y,w,h[;x,y,w,h]] \
+//!       [--face-cascade assets/face.xml]
 //!   duxcamera-bst scene --lib-dir DIR --assets-dir DIR --width W --height H \
 //!       --input in.nv12 [--output out.nv12] [--frame-type 1] [--config PATH]
 //!   duxcamera-bst filter --lib-dir DIR --assets-dir DIR --width W --height H \
@@ -16,6 +17,9 @@
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[path = "../face_haar.rs"]
+mod face_haar;
 
 const RTLD_NOW: c_int = 2;
 const RTLD_GLOBAL: c_int = 0x100;
@@ -167,6 +171,14 @@ const _: () = assert!(std::mem::size_of::<YuvFrameMetadata>() == 56);
 type BokehCtor = unsafe extern "C" fn(*mut c_void);
 type BokehInit =
     unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, u16, c_int) -> c_int;
+type BokehSetParam = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    c_int,
+    c_int,
+    *const c_int,
+    c_int,
+) -> c_int;
 type BokehProcess = unsafe extern "C" fn(
     *mut c_void,
     *const YuvFrameMetadata,
@@ -382,8 +394,10 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
     let output_path = args.map.get("output");
     let frame_type = optional_i32(args, "frame-type", 0);
     let camera_id = optional_i32(args, "camera-id", 0);
-    let face_num = optional_i32(args, "face-num", 0);
     let blur_level = optional_i32(args, "blur-level", 50);
+    let rotation = optional_i32(args, "rotation", 0);
+    let face_rect_spec = args.map.get("face-rect");
+    let face_cascade = args.map.get("face-cascade").map(PathBuf::from);
 
     let core_path = lib_dir.join("libBSTSingleAIBokeh.so");
     let core_handle = open_library(&core_path)?;
@@ -402,6 +416,12 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
         std::mem::transmute(load_symbol(
             handle,
             "_ZN4lcaf14BstSingleBokeh4initEiPKcS2_hi",
+        )?)
+    };
+    let set_param: BokehSetParam = unsafe {
+        std::mem::transmute(load_symbol(
+            handle,
+            "_ZN4lcaf14BstSingleBokeh8setParamEiiiPii",
         )?)
     };
     let process: BokehProcess = unsafe {
@@ -448,7 +468,51 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
         stride: width as u32,
         tail: [0; 24],
     };
+    let mut face_rects: Vec<c_int> = Vec::new();
+    if let Some(spec) = face_rect_spec {
+        for part in spec.split(';') {
+            let vals: Vec<i32> = part
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if vals.len() == 4 {
+                face_rects.extend_from_slice(&vals);
+            }
+        }
+    } else if let Some(cascade_path) = face_cascade {
+        match face_haar::Cascade::load(&cascade_path) {
+            Ok(cascade) => {
+                let faces = face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+                for face in faces.iter().take(8) {
+                    face_rects.extend_from_slice(&[face.x, face.y, face.w, face.h]);
+                }
+                eprintln!(
+                    "bokeh: detected {} face(s): {:?}",
+                    faces.len(),
+                    faces.iter().map(|f| (f.x, f.y, f.w, f.h)).collect::<Vec<_>>()
+                );
+            }
+            Err(error) => eprintln!("bokeh: face cascade unavailable: {error}"),
+        }
+    }
+    let face_num = (face_rects.len() / 4) as c_int;
+    let face_ptr = if face_rects.is_empty() {
+        std::ptr::null()
+    } else {
+        face_rects.as_ptr()
+    };
+    let mut setparam_ret = -1;
     let process_ret = if init_ret == 0 {
+        setparam_ret = unsafe {
+            set_param(
+                self_ptr,
+                blur_level,
+                rotation,
+                frame_type,
+                face_ptr,
+                face_num,
+            )
+        };
         unsafe {
             process(
                 self_ptr,
@@ -467,10 +531,12 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
     };
     write_output(output_path, &frame)?;
     println!(
-        "{{\"ok\":{},\"mode\":\"bokeh\",\"init\":{},\"ret\":{},\"width\":{},\"height\":{},\"bytes\":{}}}",
+        "{{\"ok\":{},\"mode\":\"bokeh\",\"init\":{},\"setparam\":{},\"ret\":{},\"faces\":{},\"width\":{},\"height\":{},\"bytes\":{}}}",
         init_ret == 0 && process_ret == 0,
         init_ret,
+        setparam_ret,
         process_ret,
+        face_num,
         width,
         height,
         frame.len()

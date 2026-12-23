@@ -57,9 +57,16 @@ feeds the current 800x600 preview frame; verified on Y900 (init=0, process=0,
   downscaled). `algo.detect_scene` returns scene ID 0..10 with the stock
   Chinese labels (15/other = 未识别); UI polls it every 12 s while streaming.
 - **Single-camera bokeh** (`libBSTSingleAIBokeh.so` + `libbst_singlebokeh.so` +
-  `bstsinglebokeh/{bst_aibokeh.cfg,BSTAI_still}`): `BstSingleBokeh::init/doProcess`
-  with `--frame-type 1 --init-entries safe`. No-face returns `-100`; the photo
-  worker then keeps the original image.
+  `bstsinglebokeh/{bst_aibokeh.cfg,BSTAI_still}` + `face.xml`): `BstSingleBokeh::init/setParam/doProcess`
+  with `--frame-type 1 --init-entries safe`. A built-in Rust Haar evaluator
+  reads the stock `assets/face.xml` (no OpenCV dependency), groups overlapping
+  windows, and passes `[x,y,w,h]` face rects to `setParam`; no-face returns
+  `-100` and the photo worker keeps the original. No-face is tested on the
+  public astronaut image (auto 1 face on 512 and 1600x1200; output background
+  blurred, face sharp) and on a real Y900 3264x2448 still (0 faces -> ret -100).
+- **Photo pipeline order**: bokeh face detection runs on the decoded original
+  NV12 before the stock filter, then the selected filter is applied to the
+  bokeh result. This avoids filter tone shifts creating Haar false positives.
 - **Stock filter** (`libBSTFilter.so` + `bst/filter/bst_filter_config.cfg`):
   `bstFilterInit` / `bstProcessFilter` with NV12 input/output, `filter-no`
   0..7 (stock effect IDs 1..8, `BstFilterMap` + 100 - 100) and stock strength
