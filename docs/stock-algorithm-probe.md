@@ -49,16 +49,41 @@ feeds the current 800x600 preview frame; verified on Y900 (init=0, process=0,
 `~/.local/share/dux-camera/stock/libs`; package ships clean-room shims in
 `/usr/lib/dux-camera/stock-shims`.
 
+`duxcamera-bst` adds direct C/C++ bridges for the BST libraries:
+
+- **Scene** (`libBSTDSLR.so` + `libbst_ai_scene_jni.so` + `control_param_DSLR_test_encode.txt`):
+  `duxcamera-bst scene ... --frame-type 0 --init-entries safe`; runs the stock
+  `BstAISceneCore` on an 800x600 NV12 preview frame (larger frames are
+  downscaled). `algo.detect_scene` returns scene ID 0..10 with the stock
+  Chinese labels (15/other = 未识别); UI polls it every 12 s while streaming.
+- **Single-camera bokeh** (`libBSTSingleAIBokeh.so` + `libbst_singlebokeh.so` +
+  `bstsinglebokeh/{bst_aibokeh.cfg,BSTAI_still}`): `BstSingleBokeh::init/doProcess`
+  with `--frame-type 1 --init-entries safe`. No-face returns `-100`; the photo
+  worker then keeps the original image.
+- **Stock filter** (`libBSTFilter.so` + `bst/filter/bst_filter_config.cfg`):
+  `bstFilterInit` / `bstProcessFilter` with NV12 input/output, `filter-no`
+  0..7 (stock effect IDs 1..8, `BstFilterMap` + 100 - 100) and stock strength
+  10. Filter runs in `camera.shoot` only when a stock filter is selected.
+  **Photo-only boundary**: filter/bokeh are not applied to video or live preview.
+
+Photo post-processing (`stock::process_photo_stock`) decodes the saved JPEG to
+NV12 (`native/beauty.c`), runs the optional stock filter then bokeh, and
+re-encodes at JPEG quality 95. Under qemu user-mode OpenMP in the stock filter
+crashes in `__emutls_get_address`; `duxcamera-bst` supports `DUXCAMERA_BST_NO_OMP=1`
+to patch `GOMP_parallel` to a direct call, and the backend sets it for filter
+helper spawns (still uses the same LUTs, single-threaded).
+
 ## Not yet done
 
-- BST AI scene / single bokeh / filter and Meishe beauty: only direct-load
-  probed; JNI entry points still need their native object/context and asset
-  plumbing (or C++ ABI shims) reconstructed.
-- Constructors are still skipped for test copies; a proper bionic-compatible
-  init is needed only if a library's algorithm state requires static C++
-  constructors (ArcSoft HDRD works without them; see above).
+- Meishe beauty (`libNvEffectSdkCore.so`) remains direct-load / `JNI_OnLoad`
+  probed only; no JavaVM/effect parameter plumbing yet.
+- Static C++ constructors are still skipped for the private library copies;
+  BST bokeh/scene need selective `.init_array` entries (`safe`), while the
+  filter path works without them.
 - The clean-room GPU beauty shader in `quickshell/Common/Shaders/beauty.frag`
-  is the current preview implementation; it is independent of these binaries.
+  remains independent of these binaries; stock filter/bokeh are photo-only.
+- Stock scene IDs 15/unknown map to 未识别; 8/10/11 labels come from the stock
+  `str_bst_ai_scene_*` resource table and still need real-scene confirmation.
 
 ## Reproduce
 

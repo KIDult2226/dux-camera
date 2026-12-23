@@ -30,6 +30,8 @@ Singleton {
     property int beautyWhiten: 30
     property int beautyRosy: 25
     property string beautyFilter: "natural"
+    property int stockFilter: -1
+    property bool stockBokeh: true
     property bool autoSaveGallery: true
     property bool focusSound: false
 
@@ -67,6 +69,10 @@ Singleton {
                 root.beautyRosy = Math.max(0, Math.min(100, data.beautyRosy));
             if (typeof data.beautyFilter === "string")
                 root.beautyFilter = data.beautyFilter;
+            if (typeof data.stockFilter === "number")
+                root.stockFilter = Math.max(-1, Math.min(7, Math.round(data.stockFilter)));
+            if (typeof data.stockBokeh === "boolean")
+                root.stockBokeh = data.stockBokeh;
             if (typeof data.autoSaveGallery === "boolean")
                 root.autoSaveGallery = data.autoSaveGallery;
             if (typeof data.focusSound === "boolean")
@@ -86,6 +92,8 @@ Singleton {
             "beautyWhiten": root.beautyWhiten,
             "beautyRosy": root.beautyRosy,
             "beautyFilter": root.beautyFilter,
+            "stockFilter": root.stockFilter,
+            "stockBokeh": root.stockBokeh,
             "autoSaveGallery": root.autoSaveGallery,
             "focusSound": root.focusSound
         }, null, 2)
@@ -114,6 +122,12 @@ Singleton {
             if (key === "beautyWhiten" && root.beautyWhiten !== 30)
                 return false;
             if (key === "beautyRosy" && root.beautyRosy !== 25)
+                return false;
+            if (key === "beautyFilter" && root.beautyFilter !== "natural")
+                return false;
+            if (key === "stockFilter" && root.stockFilter !== -1)
+                return false;
+            if (key === "stockBokeh" && root.stockBokeh !== true)
                 return false;
             if (key === "showGrid" && root.showGrid !== false)
                 return false;
@@ -152,6 +166,12 @@ Singleton {
                 break;
             case "beautyFilter":
                 root.beautyFilter = "natural";
+                break;
+            case "stockFilter":
+                root.stockFilter = -1;
+                break;
+            case "stockBokeh":
+                root.stockBokeh = true;
                 break;
             case "showGrid":
                 root.showGrid = false;

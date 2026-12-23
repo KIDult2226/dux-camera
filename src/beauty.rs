@@ -27,6 +27,78 @@ extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn dx_jpeg_to_nv12_file(
+        src: *const c_char,
+        dst: *const c_char,
+        out_width: *mut c_int,
+        out_height: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn dx_nv12_to_jpeg_file(
+        src: *const c_char,
+        width: c_int,
+        height: c_int,
+        dst: *const c_char,
+        quality: c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+}
+
+fn c_error(err: &[c_char; 256]) -> String {
+    let bytes: Vec<u8> = err
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+pub fn jpeg_to_nv12_file(src: &str, dst: &str) -> Result<(usize, usize), String> {
+    let c_src = CString::new(src).map_err(|_| "invalid source path".to_string())?;
+    let c_dst = CString::new(dst).map_err(|_| "invalid destination path".to_string())?;
+    let mut width: c_int = 0;
+    let mut height: c_int = 0;
+    let mut err = [0 as c_char; 256];
+    let rc = unsafe {
+        dx_jpeg_to_nv12_file(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            &mut width,
+            &mut height,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("jpeg_to_nv12: {}", c_error(&err)));
+    }
+    if width <= 0 || height <= 0 {
+        return Err("jpeg_to_nv12: invalid dimensions".into());
+    }
+    Ok((width as usize, height as usize))
+}
+
+pub fn nv12_to_jpeg_file(src: &str, width: usize, height: usize, dst: &str, quality: i32) -> Result<(), String> {
+    let c_src = CString::new(src).map_err(|_| "invalid source path".to_string())?;
+    let c_dst = CString::new(dst).map_err(|_| "invalid destination path".to_string())?;
+    let mut err = [0 as c_char; 256];
+    let rc = unsafe {
+        dx_nv12_to_jpeg_file(
+            c_src.as_ptr(),
+            width as c_int,
+            height as c_int,
+            c_dst.as_ptr(),
+            quality as c_int,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!("nv12_to_jpeg: {}", c_error(&err)));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

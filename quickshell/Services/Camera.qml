@@ -38,6 +38,10 @@ Singleton {
     property string hdrEngine: ""
     property string hdrError: ""
     property bool hdrBusy: false
+    property int sceneId: -1
+    property string sceneLabel: "场景未识别"
+    property string sceneError: ""
+    property bool sceneBusy: false
     property bool proManual: false
     property real proEv: 0
     property real proExposureMs: 10
@@ -96,6 +100,7 @@ Singleton {
                 root.opening = false;
                 root.errorMessage = "";
                 hdrFirstTimer.restart();
+                sceneFirstTimer.restart();
                 if (root.mode === "night")
                     root.sendControlsRaw(false, 0.8, 0, 0, 0);
                 else if (root.mode === "pro")
@@ -119,6 +124,9 @@ Singleton {
             root.previewHeight = 0;
             root.photoBusy = false;
             root.hdrError = "";
+            root.sceneError = "";
+            root.sceneId = -1;
+            root.sceneLabel = "场景未识别";
         });
         Backend.subscribe("camera.failed", data => {
             root.opening = false;
@@ -137,7 +145,10 @@ Singleton {
                 root.lastPhotoPath = data.path;
                 root.lastThumbPath = data.path;
                 const beauty = data.beauty ? " · 美颜" : "";
-                root.toast("已保存 · " + data.path.split("/").pop() + beauty);
+                const bokeh = data.bokeh ? " · 虚化" : "";
+                const stockFilter = data.stock_filter_applied ? (" · 原厂滤镜 " + data.stock_filter) : "";
+                const warnings = data.warnings && data.warnings.length > 0 ? (" · " + data.warnings[0]) : "";
+                root.toast("已保存 · " + data.path.split("/").pop() + beauty + bokeh + stockFilter + warnings);
             }
         });
         Backend.subscribe("photo.failed", data => {
@@ -201,6 +212,24 @@ Singleton {
             root.hdrClass = Number(res.class || 0);
             root.hdrYMean = Number(res.y_mean || 0);
             root.hdrEngine = String(res.engine || "arcsoft-hdrd");
+        });
+    }
+
+    function detectScene() {
+        if (!Backend.connected || !root.streaming || root.sceneBusy)
+            return;
+        if (!root.algoStatus || !root.algoStatus.bst || !root.algoStatus.bst.available)
+            return;
+        root.sceneBusy = true;
+        Backend.call("algo.detect_scene", null, res => {
+            root.sceneBusy = false;
+            if (res.error) {
+                root.sceneError = String(res.error);
+                return;
+            }
+            root.sceneError = "";
+            root.sceneId = Number(res.scene !== undefined ? res.scene : -1);
+            root.sceneLabel = String(res.scene_label || "场景未识别");
         });
     }
 
@@ -350,7 +379,13 @@ Singleton {
             return;
         }
         root.photoBusy = true;
-        Backend.call("camera.shoot", { "beauty": root.beautyPayload() }, res => {
+        const bokeh = root.mode === "portrait" && SettingsData.stockBokeh;
+        Backend.call("camera.shoot", {
+            "beauty": root.beautyPayload(),
+            "bokeh": bokeh,
+            "stock_filter": SettingsData.stockFilter,
+            "filter_strength": 10
+        }, res => {
             if (res.error) {
                 root.photoBusy = false;
                 root.errorMessage = String(res.error);
@@ -469,6 +504,20 @@ Singleton {
         repeat: true
         running: root.ready && !root.recording
         onTriggered: root.detectHdr()
+    }
+
+    Timer {
+        id: sceneFirstTimer
+        interval: 1600
+        onTriggered: root.detectScene()
+    }
+
+    Timer {
+        id: scenePollTimer
+        interval: 12000
+        repeat: true
+        running: root.ready && !root.recording
+        onTriggered: root.detectScene()
     }
 
     Timer {

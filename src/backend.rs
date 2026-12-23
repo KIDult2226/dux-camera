@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -52,6 +52,9 @@ struct ActiveCamera {
 struct ShotJob {
     path: PathBuf,
     beauty: Option<BeautySettings>,
+    bokeh: bool,
+    stock_filter: Option<u32>,
+    filter_strength: u32,
 }
 
 struct OpenedInfo {
@@ -219,6 +222,7 @@ impl Backend {
             "recording.stop" => self.recording_stop(),
             "algo.status" => {
                 let (loaded, note) = self.stock.available();
+                let (bst_available, bst_note) = crate::stock::bst_available();
                 Ok(json!({
                     "beauty_preview": "gpu-shader",
                     "stock_libraries": {
@@ -228,6 +232,13 @@ impl Backend {
                         "wired": loaded,
                         "note": note,
                     },
+                    "bst": {
+                        "available": bst_available,
+                        "engines": ["scene", "bokeh", "filter"],
+                        "photo_scope": "still_filter_and_bokeh",
+                        "video_scope": "not_applied",
+                        "note": bst_note,
+                    },
                 }))
             }
             "algo.detect_hdr" => {
@@ -235,6 +246,15 @@ impl Backend {
                 let mut result = self.stock.detect_hdr(width, height, &bgra)?;
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert("engine".into(), json!("arcsoft-hdrd"));
+                    obj.insert("frame_width".into(), json!(width));
+                    obj.insert("frame_height".into(), json!(height));
+                }
+                Ok(result)
+            }
+            "algo.detect_scene" => {
+                let (width, height, bgra) = self.ring.snapshot()?;
+                let mut result = crate::stock::bst_scene_bgra(width, height, &bgra)?;
+                if let Some(obj) = result.as_object_mut() {
                     obj.insert("frame_width".into(), json!(width));
                     obj.insert("frame_height".into(), json!(height));
                 }
@@ -390,6 +410,18 @@ impl Backend {
         let shot = self.next_shot.fetch_add(1, Ordering::Relaxed);
         let beauty = params.get("beauty").and_then(BeautySettings::from_json);
         let beauty_baked = beauty.is_some();
+        let bokeh = params
+            .get("bokeh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let stock_filter = params
+            .get("stock_filter")
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+            .map(|value| value.min(7) as u32);
+        let filter_strength = param_usize(params, "filter_strength")
+            .unwrap_or(10)
+            .min(100) as u32;
         active
             .shot_jobs
             .lock()
@@ -399,6 +431,9 @@ impl Backend {
                 ShotJob {
                     path: path.clone(),
                     beauty,
+                    bokeh,
+                    stock_filter,
+                    filter_strength,
                 },
             );
         braun_proto::send(
@@ -412,6 +447,8 @@ impl Backend {
             "shot": shot,
             "path": path.to_string_lossy(),
             "beauty": beauty_baked,
+            "bokeh": bokeh,
+            "stock_filter": stock_filter,
         }))
     }
 
@@ -712,14 +749,20 @@ fn handle_reply(
                 );
                 return true;
             };
-            let path = job.path;
+            let ShotJob {
+                path,
+                beauty,
+                bokeh,
+                stock_filter,
+                filter_strength,
+            } = job;
             let path_string = path.to_string_lossy().into_owned();
-            let beauty_baked = job.beauty.is_some();
+            let beauty_baked = beauty.is_some();
             let subs = subscribers.clone();
             let join = thread::Builder::new()
                 .name("duxcamera-photo-beauty".into())
                 .spawn(move || {
-                    if let Some(settings) = job.beauty.as_ref() {
+                    if let Some(settings) = beauty.as_ref() {
                         if let Err(error) = settings.apply_jpeg_file(&path_string) {
                             emit_to(
                                 &subs,
@@ -729,12 +772,31 @@ fn handle_reply(
                             return;
                         }
                     }
+                    let stock_outcome = if bokeh || stock_filter.is_some() {
+                        crate::stock::process_photo_stock(
+                            Path::new(&path_string),
+                            bokeh,
+                            stock_filter,
+                            filter_strength,
+                        )
+                    } else {
+                        crate::stock::StockPhotoOutcome::default()
+                    };
                     emit_to(
                         &subs,
                         "photo.saved",
-                        json!({"shot": shot, "path": path_string, "beauty": beauty_baked}),
+                        json!({
+                            "shot": shot,
+                            "path": path_string,
+                            "beauty": beauty_baked,
+                            "bokeh": stock_outcome.bokeh_applied,
+                            "bokeh_face": stock_outcome.bokeh_face_found,
+                            "stock_filter": stock_filter,
+                            "stock_filter_applied": stock_outcome.filter_applied,
+                            "warnings": stock_outcome.errors,
+                        }),
                     );
-                    notify_gallery(PathBuf::from(path_string));
+                    notify_gallery(PathBuf::from(&path_string));
                 });
             if join.is_err() {
                 emit_to(

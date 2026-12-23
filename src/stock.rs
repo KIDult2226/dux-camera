@@ -5,11 +5,366 @@
 //! packaged or committed.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use serde_json::Value;
+use serde_json::{json, Value};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_path(ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "duxcamera-stock-{}-{}.{}",
+        std::process::id(),
+        seq,
+        ext
+    ))
+}
+
+fn run_bst_json(mode: &str, args: &[String], extra_env: &[(&str, &str)]) -> Result<Value, String> {
+    let helper = bst_helper_path().ok_or_else(|| "duxcamera-bst helper 未安装".to_string())?;
+    let root = StockDetector::root();
+    let libs = StockDetector::libs_dir(&root);
+    let shims = StockDetector::shims_dir(&root);
+    let assets = bst_assets_dir();
+    let library_path = format!(
+        "{}:{}{}",
+        shims.display(),
+        libs.display(),
+        std::env::var("LD_LIBRARY_PATH")
+            .map(|v| format!(":{v}"))
+            .unwrap_or_default()
+    );
+    let preload = format!("{}/liblog.so:/usr/lib/libm.so.6", shims.display());
+    let mut command = Command::new(&helper);
+    command
+        .arg(mode)
+        .arg("--lib-dir")
+        .arg(&libs)
+        .arg("--assets-dir")
+        .arg(&assets)
+        .args(args)
+        .env("LD_LIBRARY_PATH", library_path)
+        .env("LD_PRELOAD", preload)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("spawn {}: {e}", helper.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
+    if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+        return Ok(value);
+    }
+    Err(format!(
+        "duxcamera-bst {mode} 无有效响应（exit {:?}）：{}",
+        output.status.code(),
+        stdout.trim()
+    ))
+}
+
+pub fn bst_helper_path() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("DUXCAMERA_BST_HELPER") {
+        let path = PathBuf::from(value);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("duxcamera-bst");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    let packaged = PathBuf::from("/usr/lib/dux-camera/duxcamera-bst");
+    packaged.exists().then_some(packaged)
+}
+
+pub fn bst_assets_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os("DUXCAMERA_STOCK_ASSETS") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    StockDetector::root().join("assets")
+}
+
+const BST_LIBS: [&str; 5] = [
+    "libBSTFilter.so",
+    "libBSTSingleAIBokeh.so",
+    "libbst_singlebokeh.so",
+    "libBSTDSLR.so",
+    "libbst_ai_scene_jni.so",
+];
+
+pub fn bst_available() -> (bool, String) {
+    let root = StockDetector::root();
+    let libs = StockDetector::libs_dir(&root);
+    let assets = bst_assets_dir();
+    if bst_helper_path().is_none() {
+        return (false, "duxcamera-bst helper 未安装".into());
+    }
+    for name in BST_LIBS {
+        if !libs.join(name).is_file() {
+            return (false, format!("缺少 BST 库：{}", libs.join(name).display()));
+        }
+    }
+    let required_assets = [
+        "bst/filter/bst_filter_config.cfg",
+        "bstsinglebokeh/bst_aibokeh.cfg",
+        "bstsinglebokeh/BSTAI_still",
+        "bstai/control_param_DSLR_test_encode.txt",
+    ];
+    for name in required_assets {
+        if !assets.join(name).is_file() {
+            return (false, format!("缺少 BST 资源：{}", assets.join(name).display()));
+        }
+    }
+    let shims = StockDetector::shims_dir(&root);
+    if !shims.join("liblog.so").is_file() {
+        return (false, format!("兼容 shim 未准备：{}", shims.display()));
+    }
+    (true, "BST AI 场景、单摄虚化、原厂滤镜已接线（仅拍照滤镜/虚化）".into())
+}
+
+pub fn bst_scene_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, String> {
+    if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
+        return Err("invalid preview frame".into());
+    }
+    // The stock DSLR scene graph is tuned for the 800x600 preview stream;
+    // larger stills are downscaled before NV12 conversion.
+    let (scene_w, scene_h, owned) = if width > 800 || height > 600 {
+        let w = width as usize;
+        let h = height as usize;
+        let scale = (800.0 / w as f32).min(600.0 / h as f32);
+        let tw = ((w as f32 * scale) as usize).max(2) & !1;
+        let th = ((h as f32 * scale) as usize).max(2) & !1;
+        let mut scaled = vec![0u8; tw * th * 4];
+        for y in 0..th {
+            let sy = (y * h / th).min(h - 1);
+            for x in 0..tw {
+                let sx = (x * w / tw).min(w - 1);
+                let src = (sy * w + sx) * 4;
+                let dst = (y * tw + x) * 4;
+                scaled[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
+            }
+        }
+        (tw as u32, th as u32, Some(scaled))
+    } else {
+        (width, height, None)
+    };
+    let source = owned.as_deref().unwrap_or(bgra);
+    let (w, h, nv12) =
+        crate::nv12::bgra_to_nv12(source, scene_w as usize, scene_h as usize);
+    if w == 0 || h == 0 {
+        return Err("invalid preview frame".into());
+    }
+    let input = temp_path("nv12");
+    std::fs::write(&input, &nv12).map_err(|e| format!("write scene input: {e}"))?;
+    let args = vec![
+        "--width".into(),
+        w.to_string(),
+        "--height".into(),
+        h.to_string(),
+        "--input".into(),
+        input.to_string_lossy().into_owned(),
+        "--frame-type".into(),
+        "0".into(),
+        "--init-entries".into(),
+        "safe".into(),
+    ];
+    let result = run_bst_json("scene", &args, &[]);
+    let _ = std::fs::remove_file(&input);
+    let value = result?;
+    let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
+    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
+    if !ok || ret != 0 {
+        return Err(format!(
+            "BST 场景检测失败：{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("process ret != 0")
+        ));
+    }
+    let scene = value.get("scene").and_then(Value::as_i64).unwrap_or(-1);
+    let scene_label = match scene {
+        0 => "日出日落",
+        1 => "蓝天",
+        2 => "花朵",
+        3 => "风景",
+        4 => "植物",
+        5 => "动物",
+        6 => "食物",
+        7 => "文档扫描",
+        8 => "夜景",
+        9 => "人像",
+        10 => "微距",
+        _ => "未识别",
+    };
+    Ok(json!({
+        "engine": "bst-ai-scene",
+        "scene": scene,
+        "scene_label": scene_label,
+        "width": w,
+        "height": h,
+    }))
+}
+
+pub fn bst_filter_nv12(
+    input: &Path,
+    output: &Path,
+    width: usize,
+    height: usize,
+    filter_no: u32,
+    strength: u32,
+    run_mode: u32,
+) -> Result<Value, String> {
+    let args = vec![
+        "--width".into(),
+        width.to_string(),
+        "--height".into(),
+        height.to_string(),
+        "--input".into(),
+        input.to_string_lossy().into_owned(),
+        "--output".into(),
+        output.to_string_lossy().into_owned(),
+        "--frame-type".into(),
+        run_mode.to_string(),
+        "--camera-id".into(),
+        "0".into(),
+        "--sensor-id".into(),
+        "0".into(),
+        "--filter-no".into(),
+        filter_no.to_string(),
+        "--strength".into(),
+        strength.min(100).to_string(),
+    ];
+    let value = run_bst_json("filter", &args, &[("DUXCAMERA_BST_NO_OMP", "1")])?;
+    let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
+    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
+    if !ok || ret != 0 {
+        return Err(format!(
+            "BST 滤镜失败：{}",
+            value.get("error").and_then(Value::as_str).unwrap_or("process ret != 0")
+        ));
+    }
+    Ok(value)
+}
+
+pub fn bst_bokeh_nv12(
+    input: &Path,
+    output: &Path,
+    width: usize,
+    height: usize,
+    blur_level: u32,
+) -> Result<Value, String> {
+    let args = vec![
+        "--width".into(),
+        width.to_string(),
+        "--height".into(),
+        height.to_string(),
+        "--input".into(),
+        input.to_string_lossy().into_owned(),
+        "--output".into(),
+        output.to_string_lossy().into_owned(),
+        "--frame-type".into(),
+        "1".into(),
+        "--camera-id".into(),
+        "0".into(),
+        "--blur-level".into(),
+        blur_level.min(100).to_string(),
+        "--init-entries".into(),
+        "safe".into(),
+    ];
+    run_bst_json("bokeh", &args, &[])
+}
+
+#[derive(Default)]
+pub struct StockPhotoOutcome {
+    pub filter_applied: bool,
+    pub bokeh_applied: bool,
+    pub bokeh_face_found: bool,
+    pub errors: Vec<String>,
+}
+
+pub fn process_photo_stock(
+    path: &Path,
+    bokeh: bool,
+    filter_no: Option<u32>,
+    filter_strength: u32,
+) -> StockPhotoOutcome {
+    let mut outcome = StockPhotoOutcome::default();
+    if !bokeh && filter_no.is_none() {
+        return outcome;
+    }
+    let input = temp_path("nv12");
+    let work = temp_path("nv12");
+    let bokeh_out = temp_path("nv12");
+    let path_string = path.to_string_lossy().into_owned();
+    let input_string = input.to_string_lossy().into_owned();
+    let work_string = work.to_string_lossy().into_owned();
+    let bokeh_string = bokeh_out.to_string_lossy().into_owned();
+    let result = (|| -> Result<(), String> {
+        let (width, height) =
+            crate::beauty::jpeg_to_nv12_file(&path_string, &input_string)?;
+        let mut current = input.clone();
+        let mut current_string = input_string.clone();
+        if let Some(filter_no) = filter_no {
+            match bst_filter_nv12(
+                &current,
+                &work,
+                width,
+                height,
+                filter_no,
+                filter_strength,
+                1,
+            ) {
+                Ok(_) => {
+                    outcome.filter_applied = true;
+                    current = work.clone();
+                    current_string = work_string.clone();
+                }
+                Err(error) => outcome.errors.push(error),
+            }
+        }
+        if bokeh {
+            match bst_bokeh_nv12(&current, &bokeh_out, width, height, 50) {
+                Ok(value) => {
+                    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
+                    if ret == 0 {
+                        outcome.bokeh_applied = true;
+                        outcome.bokeh_face_found = true;
+                        current = bokeh_out.clone();
+                        current_string = bokeh_string.clone();
+                    } else if ret == -100 {
+                        outcome.errors.push("BST 虚化未检测到人脸，保留原图".into());
+                    } else {
+                        outcome.errors.push(format!("BST 虚化返回 {ret}"));
+                    }
+                }
+                Err(error) => outcome.errors.push(error),
+            }
+        }
+        if outcome.filter_applied || outcome.bokeh_applied {
+            crate::beauty::nv12_to_jpeg_file(&current_string, width, height, &path_string, 95)?;
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&work);
+    let _ = std::fs::remove_file(&bokeh_out);
+    if let Err(error) = result {
+        outcome.errors.push(error);
+    }
+    outcome
+}
 
 struct Helper {
     child: Child,
@@ -108,7 +463,13 @@ impl StockDetector {
         if !shim_ok {
             return (false, format!("兼容 shim 未准备：{}", shims.display()));
         }
-        (true, "ArcSoft HDRD（HDR 场景检测）已接线；BST/Meishe 尚未接线".into())
+        let (bst_ok, bst_note) = bst_available();
+        let note = if bst_ok {
+            format!("ArcSoft HDRD（HDR 场景）已接线；{bst_note}")
+        } else {
+            format!("ArcSoft HDRD（HDR 场景）已接线；BST 未就绪：{bst_note}")
+        };
+        (true, note)
     }
 
     fn spawn(&self) -> Result<Helper, String> {
@@ -292,43 +653,129 @@ fn patch_stock_elf(data: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {}: {e}", src.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)
+                .map_err(|e| format!("copy {} -> {}: {e}", path.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String> {
-    use std::path::{Path, PathBuf};
     let src_root = PathBuf::from(source_dir);
-    let mut candidates = Vec::new();
-    candidates.push(src_root.clone());
-    candidates.push(src_root.join("lib/arm64-v8a"));
-    candidates.push(src_root.join("libs"));
-    let find = |name: &str| -> Option<PathBuf> {
-        candidates
+    let mut lib_candidates = vec![
+        src_root.clone(),
+        src_root.join("lib/arm64-v8a"),
+        src_root.join("lib64"),
+        src_root.join("libs"),
+    ];
+    if src_root.join("assets").is_dir() {
+        lib_candidates.push(src_root.join("lib/arm64-v8a"));
+    }
+    let find_lib = |name: &str| -> Option<PathBuf> {
+        lib_candidates
             .iter()
             .map(|d| d.join(name))
             .find(|p| p.is_file())
     };
-    let hdr = find("libarcsoft_hdr_detection.so")
-        .ok_or_else(|| format!("未找到 libarcsoft_hdr_detection.so（在 {}）", src_root.display()))?;
-    let mpbase = find("libmpbase.so")
-        .ok_or_else(|| format!("未找到 libmpbase.so（在 {}）", src_root.display()))?;
+    let mut lib_names: Vec<&str> = vec!["libarcsoft_hdr_detection.so", "libmpbase.so"];
+    lib_names.extend(BST_LIBS.iter().copied());
+    let mut lib_paths = Vec::new();
+    let mut missing = Vec::new();
+    for name in &lib_names {
+        match find_lib(name) {
+            Some(path) => lib_paths.push(((*name).to_string(), path)),
+            None => missing.push(*name),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "未找到原厂算法库 {:?}（搜索 {} 下 lib/arm64-v8a、lib64、libs）",
+            missing,
+            src_root.display()
+        ));
+    }
+
+    let mut asset_candidates = Vec::new();
+    if let Some(value) = std::env::var_os("DUXCAMERA_STOCK_ASSETS_SRC") {
+        if !value.is_empty() {
+            asset_candidates.push(PathBuf::from(value));
+        }
+    }
+    asset_candidates.push(src_root.join("assets"));
+    if let Some(parent) = src_root.parent() {
+        asset_candidates.push(parent.join("assets"));
+        if let Some(grand) = parent.parent() {
+            asset_candidates.push(grand.join("assets"));
+        }
+    }
+    asset_candidates.push(src_root.clone());
+    let assets_src = asset_candidates
+        .into_iter()
+        .find(|dir| dir.join("bst/filter/bst_filter_config.cfg").is_file())
+        .ok_or_else(|| {
+            format!(
+                "未找到原厂算法资源（需要 assets/bst/filter/bst_filter_config.cfg，在 {} 附近）",
+                src_root.display()
+            )
+        })?;
+
     let dest = match dest_dir {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => StockDetector::root(),
     };
     let libs = dest.join("libs");
+    let assets = dest.join("assets");
     std::fs::create_dir_all(&libs).map_err(|e| format!("create {}: {e}", libs.display()))?;
-    for (name, src) in [
-        ("libarcsoft_hdr_detection.so", &hdr),
-        ("libmpbase.so", &mpbase),
-    ] {
+    std::fs::create_dir_all(&assets).map_err(|e| format!("create {}: {e}", assets.display()))?;
+    let mut files = Vec::new();
+    for (name, src) in &lib_paths {
         let mut bytes = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
         patch_stock_elf(&mut bytes).map_err(|e| format!("{}: {e}", src.display()))?;
         let out = libs.join(name);
         std::fs::write(&out, &bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
+        files.push(format!("libs/{name}"));
     }
-    Ok(serde_json::json!({
+    for dir in ["bst", "bstai", "bstsinglebokeh", "bstdc"] {
+        let from = assets_src.join(dir);
+        if from.is_dir() {
+            copy_dir_all(&from, &assets.join(dir))?;
+            files.push(format!("assets/{dir}/"));
+        }
+    }
+    for name in [
+        "BSTSWAD_AI",
+        "BSTSWAD_Calib.bin",
+        "BSTSWADParamList.cfg",
+        "bst_filter_config.cfg",
+    ] {
+        let from = if assets_src.join(name).is_file() {
+            assets_src.join(name)
+        } else {
+            assets_src.join("bstdc").join(name)
+        };
+        if from.is_file() {
+            std::fs::copy(&from, assets.join(name))
+                .map_err(|e| format!("copy {}: {e}", from.display()))?;
+            files.push(format!("assets/{name}"));
+        }
+    }
+    Ok(json!({
         "ok": true,
         "source": src_root.to_string_lossy(),
+        "assets_source": assets_src.to_string_lossy(),
         "dest": dest.to_string_lossy(),
-        "files": ["libs/libarcsoft_hdr_detection.so", "libs/libmpbase.so"],
-        "note": "cleared .gnu.version and zeroed DT_INIT_ARRAYSZ on private copies"
+        "files": files,
+        "note": "cleared .gnu.version and zeroed DT_INIT_ARRAYSZ on private copies; BST assets staged"
     }))
 }

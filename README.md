@@ -20,13 +20,14 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **录像分辨率**：Braun 预览帧固定 800×600（sensor 1600×1200），当前 MP4 视频轨为 800×600@30fps；更高分辨率录像需要 Braun/ISP 提供更大帧或直接走 CamX/ISP 管线。
 - **美颜烘焙代价**：照片为 CPU 单张处理（1600×1200 级，几百毫秒内）；录像为 CPU 逐帧烘焙（800×600 30fps 实测无丢帧）；关闭美颜后退回原始链路，不做计算。
 - **录像音频同步**：音频与视频轨起点相差约几十毫秒（PulseAudio 首帧缓冲延迟），未写入 edit list 精确剪辑；播放器可正常播放。
-- **闭源算法库**：研究探测表明 ArcSoft、BST、Meishe 等 ARM64 原厂 `.so` 可在 glibc 下通过 ELF 版本改写 + bionic shim + 跳过静态构造函数加载；但 JNI/算法入口接线尚未集成到应用。详见 `docs/stock-algorithm-probe.md`。原厂 `.so` 与模型不随本仓库/包分发。
+- **闭源算法库**：ArcSoft HDRD（`algo.detect_hdr`）已接线；BST AI 场景（`algo.detect_scene`，预览 800×600）、单摄虚化（人像拍照）和原厂滤镜 0..7（Cool/Film/Fresh/LOMO/New York/Pink/Sakura/Sunny，拍照）已接入 `duxcamera-bst` helper；Meishe 美颜仍仅完成 direct-load 探测。原厂 `.so`/模型不随包分发，见 `docs/stock-algorithm-probe.md`。滤镜/虚化目前只作用于拍照，不作用于录像或实时预览。
 - 本应用面向 Y900（aarch64）的 Braun 服务；其他机器无 `/dev/video16` 或 Braun 时只能查看 UI。
 
 
 ## 原厂算法接线与专业控制
 
-- **ArcSoft HDRD**（`libarcsoft_hdr_detection.so` + `libmpbase.so`）：已通过 `src/stock.rs` + `src/bin/duxcamera-stock.rs` 接入 `algo.status` / `algo.detect_hdr` IPC，并在 QML 中显示原始分数/类别，可用于 HDR 场景提示。原厂库不随包分发；把固件 lib 目录传给 `duxcamera stock-prepare <SRC_DIR>`，它会在 `~/.local/share/dux-camera/stock/libs` 生成清除 Android ELF 版本引用并跳过静态构造的私有副本（shim 由包安装到 `/usr/lib/dux-camera/stock-shims`）。也可用 `DUXCAMERA_STOCK_DIR` 覆盖目录。BST AI 场景/单摄虚化、Meishe 美颜仍仅完成 direct-load 探测，未接线。
+- **ArcSoft HDRD**（`libarcsoft_hdr_detection.so` + `libmpbase.so`）：已通过 `src/stock.rs` + `src/bin/duxcamera-stock.rs` 接入 `algo.status` / `algo.detect_hdr` IPC，并在 QML 中显示原始分数/类别，可用于 HDR 场景提示。原厂库不随包分发；把固件解包目录传给 `duxcamera stock-prepare <SRC_DIR>`，它会在 `~/.local/share/dux-camera/stock/{libs,assets}` 生成清除 Android ELF 版本引用并跳过静态构造的私有库副本，并复制 BST 场景/单摄虚化/滤镜所需模型与 cfg（shim 由包安装到 `/usr/lib/dux-camera/stock-shims`）。也可用 `DUXCAMERA_STOCK_DIR` 覆盖目录。
+- **BST AI 场景 / 单摄虚化 / 原厂滤镜**：`src/bin/duxcamera-bst.rs` 直接调用原厂 C/C++ 入口：`BstAISceneCore`（预览场景 ID 0..10 + 未识别）、`BstSingleBokeh`（人像模式拍照，未检测到人脸保留原图）、`bstFilterInit/bstProcessFilter`（拍照滤镜 0..7，原厂强度 10）。后端在保存 JPEG 后按需解码到 NV12、依次处理并重编码；Meishe 美颜仍未接线。
 - **专业/夜景**：需配套新版 `braun`（`2026.12.23.r16+`）的 `Controls` 协议扩展。`camera.controls` IPC 支持手动快门（微秒）、模拟增益、手动白平衡色温，以及自动 EV 补偿；专业模式面板提供手动开关、EV、快门、ISO、白平衡控制，夜景模式调用 `ev=+0.8` 让 Braun 自动曝光与其 16 帧包围合成变亮。旧版 Braun 会拒绝或忽略该扩展。
 - **录像分辨率**：Braun `PREVIEW_CELLS` 提升到 2048 后，前置 SC820ACS 预览/录像为 1632×1224@30fps（Iris 硬件 H.264/HEVC，2 秒 60 帧 0 丢帧实测），后置 OV02B10 仍为 800×600（2×2 cell 预览设计的上限；全传感器 1600×1200 预览需另写逐像素 demosaic shader）。
 

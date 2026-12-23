@@ -38,6 +38,17 @@ FloatingWindow {
         { "key": "warm", "label": "暖阳" },
         { "key": "zrdy", "label": "清透" }
     ]
+    readonly property var stockFilterOptions: [
+        { "value": -1, "label": "关" },
+        { "value": 0, "label": "Cool" },
+        { "value": 1, "label": "Film" },
+        { "value": 2, "label": "Fresh" },
+        { "value": 3, "label": "LOMO" },
+        { "value": 4, "label": "New York" },
+        { "value": 5, "label": "Pink" },
+        { "value": 6, "label": "Sakura" },
+        { "value": 7, "label": "Sunny" }
+    ]
 
     function showToast(text) {
         if (!text)
@@ -819,6 +830,50 @@ FloatingWindow {
                 }
             }
 
+            StyledText {
+                text: "原厂 BST 滤镜（仅拍照）"
+                color: Theme.surfaceText
+                font.pixelSize: Style.fontSizeMedium
+            }
+            Flow {
+                width: parent.width
+                spacing: Style.spacingXS
+
+                Repeater {
+                    model: window.stockFilterOptions
+                    DButton {
+                        required property var modelData
+                        text: modelData.label
+                        variant: SettingsData.stockFilter === modelData.value ? "filled" : "tonal"
+                        buttonHeight: Style.buttonHeightS
+                        minimumWidth: 32
+                        onClicked: {
+                            SettingsData.stockFilter = modelData.value;
+                            SettingsData.save();
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                width: parent.width
+                StyledText {
+                    text: "人像单摄虚化（BST）"
+                    color: Theme.surfaceText
+                    font.pixelSize: Style.fontSizeMedium
+                }
+                Item { Layout.fillWidth: true }
+                DToggle {
+                    hideText: true
+                    checked: SettingsData.stockBokeh
+                    Layout.alignment: Qt.AlignVCenter
+                    onToggled: value => {
+                        SettingsData.stockBokeh = value;
+                        SettingsData.save();
+                    }
+                }
+            }
+
             Row {
                 width: parent.width
                 spacing: Style.spacingS
@@ -829,7 +884,7 @@ FloatingWindow {
                     variant: "outlined"
                     buttonHeight: Style.buttonHeightS
                     onClicked: {
-                        SettingsData.resetToDefault(["beautyEnabled", "beautySmooth", "beautyWhiten", "beautyRosy", "beautyFilter"]);
+                        SettingsData.resetToDefault(["beautyEnabled", "beautySmooth", "beautyWhiten", "beautyRosy", "beautyFilter", "stockFilter", "stockBokeh"]);
                     }
                 }
                 DButton {
@@ -1392,7 +1447,7 @@ FloatingWindow {
                         }
                         StyledText {
                             width: parent.width
-                            text: "预览美颜：GPU Shader；保存照片/录像：CPU 烘焙同一套磨皮/美白/红润/滤镜\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.note || Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测") + "\nArcSoft HDRD：" + (Camera.hdrError !== "" ? Camera.hdrError : (Camera.hdrEngine !== "" ? ("分数 " + Camera.hdrScore.toFixed(3) + " / " + Camera.hdrScore2.toFixed(3) + " · 类别 " + Camera.hdrClass + " · Y " + Camera.hdrYMean.toFixed(1)) : "尚未检测"))
+                            text: "预览美颜：GPU Shader；保存照片/录像：CPU 烘焙同一套磨皮/美白/红润/滤镜\n原厂算法库：" + (Camera.algoStatus && Camera.algoStatus.stock_libraries ? (Camera.algoStatus.stock_libraries.note || Camera.algoStatus.stock_libraries.reason || "未装载") : "待检测") + "\nArcSoft HDRD：" + (Camera.hdrError !== "" ? Camera.hdrError : (Camera.hdrEngine !== "" ? ("分数 " + Camera.hdrScore.toFixed(3) + " / " + Camera.hdrScore2.toFixed(3) + " · 类别 " + Camera.hdrClass + " · Y " + Camera.hdrYMean.toFixed(1)) : "尚未检测")) + "\nBST 场景：" + (Camera.sceneError !== "" ? Camera.sceneError : (Camera.sceneBusy ? "检测中…" : Camera.sceneLabel)) + "\nBST 拍照：" + (Camera.algoStatus && Camera.algoStatus.bst ? (Camera.algoStatus.bst.available ? (Camera.algoStatus.bst.note || "单摄虚化与原厂滤镜已接线") : (Camera.algoStatus.bst.note || "未准备")) : "待检测")
                             color: Theme.surfaceVariantText
                             font.pixelSize: Style.fontSizeSmall
                             wrapMode: Text.WordWrap

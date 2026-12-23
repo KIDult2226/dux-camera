@@ -9,6 +9,10 @@ license = "MIT"
 name = "duxcamera"
 path = "src/main.rs"
 
+[[bin]]
+name = "duxcamera-bst"
+path = "src/bin/duxcamera-bst.rs"
+
 [dependencies]
 libc = "0.2"
 libloading = "0.8"
