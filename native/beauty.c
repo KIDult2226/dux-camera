@@ -79,8 +79,37 @@ static float *ensure_mask(size_t count) {
     return mask_scratch;
 }
 
+static _Thread_local float *beauty_rows = NULL;
+static _Thread_local size_t beauty_rows_capacity = 0;
+static _Thread_local uint8_t *beauty_row_active = NULL;
+static _Thread_local size_t beauty_row_active_capacity = 0;
+
+static float *ensure_beauty_rows(size_t floats) {
+    if (floats > beauty_rows_capacity) {
+        float *next = (float *)realloc(beauty_rows, floats * sizeof(float));
+        if (!next)
+            return NULL;
+        beauty_rows = next;
+        beauty_rows_capacity = floats;
+    }
+    return beauty_rows;
+}
+
+static uint8_t *ensure_beauty_active(size_t rows) {
+    if (rows > beauty_row_active_capacity) {
+        uint8_t *next = (uint8_t *)realloc(beauty_row_active, rows);
+        if (!next)
+            return NULL;
+        beauty_row_active = next;
+        beauty_row_active_capacity = rows;
+    }
+    return beauty_row_active;
+}
+
 static _Thread_local uint16_t *denoise_rows = NULL;
 static _Thread_local size_t denoise_capacity = 0;
+static _Thread_local uint8_t *denoise_luma = NULL;
+static _Thread_local size_t denoise_luma_capacity = 0;
 
 static uint16_t *ensure_denoise(size_t count) {
     if (count > denoise_capacity) {
@@ -93,6 +122,21 @@ static uint16_t *ensure_denoise(size_t count) {
     return denoise_rows;
 }
 
+static uint8_t *ensure_denoise_luma(size_t count) {
+    if (count > denoise_luma_capacity) {
+        uint8_t *next = (uint8_t *)realloc(denoise_luma, count * sizeof(uint8_t));
+        if (!next)
+            return NULL;
+        denoise_luma = next;
+        denoise_luma_capacity = count;
+    }
+    return denoise_luma;
+}
+
+static inline int luma_u8(const uint8_t *px) {
+    return (54 * px[2] + 183 * px[1] + 19 * px[0]) >> 8;
+}
+
 /// Fast preview denoise: blur luminance with a 3x3 separable binomial while
 /// keeping a fraction of the original luma detail, and leave chroma
 /// (B-Y, G-Y, R-Y) untouched. Unlike a per-channel blur this cannot bleed
@@ -103,22 +147,21 @@ void dx_denoise_bgra(uint8_t *bgra, int width, int height) {
     const size_t w = (size_t)width;
     const size_t h = (size_t)height;
     uint16_t *rows = ensure_denoise(w * h);
-    if (!rows)
+    uint8_t *luma_pixels = ensure_denoise_luma(w * h);
+    if (!rows || !luma_pixels)
         return;
+    // Compute each pixel's luma once into denoise_luma and reuse it for the
+    // horizontal/vertical passes and the detail-preserving adjustment.
     for (size_t y = 0; y < h; ++y) {
         const uint8_t *row = bgra + y * w * 4;
+        uint8_t *lrow = luma_pixels + y * w;
         uint16_t *dst = rows + y * w;
-        for (size_t x = 0; x < w; ++x) {
-            size_t xl = x > 0 ? x - 1 : 0;
-            size_t xr = x + 1 < w ? x + 1 : w - 1;
-            const uint8_t *pl = row + xl * 4;
-            const uint8_t *pc = row + x * 4;
-            const uint8_t *pr = row + xr * 4;
-            int yl = (54 * pl[2] + 183 * pl[1] + 19 * pl[0]) >> 8;
-            int yc = (54 * pc[2] + 183 * pc[1] + 19 * pc[0]) >> 8;
-            int yr = (54 * pr[2] + 183 * pr[1] + 19 * pr[0]) >> 8;
-            dst[x] = (uint16_t)(yl + 2 * yc + yr);
-        }
+        for (size_t x = 0; x < w; ++x)
+            lrow[x] = (uint8_t)luma_u8(row + x * 4);
+        dst[0] = (uint16_t)(3 * lrow[0] + lrow[1]);
+        for (size_t x = 1; x + 1 < w; ++x)
+            dst[x] = (uint16_t)(lrow[x - 1] + 2 * lrow[x] + lrow[x + 1]);
+        dst[w - 1] = (uint16_t)(lrow[w - 2] + 3 * lrow[w - 1]);
     }
     for (size_t y = 0; y < h; ++y) {
         size_t yu = y > 0 ? y - 1 : 0;
@@ -127,15 +170,15 @@ void dx_denoise_bgra(uint8_t *bgra, int width, int height) {
         const uint16_t *ru = rows + yu * w;
         const uint16_t *rc = rows + y * w;
         const uint16_t *rd = rows + yd * w;
+        const uint8_t *lrow = luma_pixels + y * w;
         for (size_t x = 0; x < w; ++x) {
             int yb = (int)((ru[x] + 2 * rc[x] + rd[x] + 8) >> 4);
             uint8_t *px = row + x * 4;
-            int y0 = (54 * px[2] + 183 * px[1] + 19 * px[0]) >> 8;
+            int d = yb - (int)lrow[x];
             // Keep 3/8 of the original luma detail over the blurred luma,
             // applying the same delta to R/G/B so colour differences
             // (R-Y, B-Y) stay exactly unchanged.
-            int delta = (yb - y0) * 5;
-            int adjust = delta >= 0 ? (delta + 4) / 8 : -((-delta + 4) / 8);
+            int adjust = (d * 5 + (d >= 0 ? 4 : -4)) / 8;
             int b = (int)px[0] + adjust;
             int g = (int)px[1] + adjust;
             int r = (int)px[2] + adjust;
@@ -164,6 +207,13 @@ static void beauty_h_row(const uint8_t *bgra, int width, int height, int y,
         const uint8_t *pc = row + (size_t)x * 4;
         const uint8_t *pr = row + (size_t)xr * 4;
         float ml = mrow[xl], mc = mrow[x], mr = mrow[xr];
+        if (ml + mc + mr <= 0.0f) {
+            out[x * 4 + 0] = 0.0f;
+            out[x * 4 + 1] = 0.0f;
+            out[x * 4 + 2] = 0.0f;
+            out[x * 4 + 3] = 0.0f;
+            continue;
+        }
         float rv = a * ml * pl[2] + b * mc * pc[2] + a * mr * pr[2];
         float gv = a * ml * pl[1] + b * mc * pc[1] + a * mr * pr[1];
         float bv = a * ml * pl[0] + b * mc * pc[0] + a * mr * pr[0];
@@ -184,10 +234,13 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
     const size_t count = w * h;
     const int selective = (smooth + whiten + rosy) > 0.001f;
     float *masks = NULL;
+    uint8_t *row_active = NULL;
     if (selective) {
         masks = ensure_mask(count);
-        if (!masks) {
+        row_active = ensure_beauty_active(h);
+        if (!masks || !row_active) {
             smooth = whiten = rosy = 0.0f;
+            masks = NULL;
         }
     }
     if (masks) {
@@ -195,6 +248,8 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                                   && fabsf(saturation - 1.0f) < 1e-6f);
         for (size_t y = 0; y < h; ++y) {
             const uint8_t *row = bgra + y * w * 4;
+            float *mout = masks + y * w;
+            int active = 0;
             for (size_t x = 0; x < w; ++x) {
                 const int bi = row[x * 4 + 0];
                 const int gi = row[x * 4 + 1];
@@ -203,20 +258,24 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                 // skin_mask requires r > g > b, y > 0.04 and cb < -0.04.
                 const int yi = (54 * ri + 183 * gi + 19 * bi) >> 8;
                 if (!(ri > gi && gi > bi && yi > 8 && bi + 14 < yi)) {
-                    masks[y * w + x] = 0.0f;
+                    mout[x] = 0.0f;
                     continue;
                 }
                 float bl = bi * (1.0f / 255.0f);
                 float g = gi * (1.0f / 255.0f);
                 float r = ri * (1.0f / 255.0f);
-                masks[y * w + x] = skin_mask(r, g, bl);
+                float m = skin_mask(r, g, bl);
+                mout[x] = m;
+                if (m > 0.0001f)
+                    active = 1;
             }
+            row_active[y] = (uint8_t)active;
         }
         int radius = (width + 1999) / 2000;
         if (radius < 1) radius = 1;
         if (radius > 3) radius = 3;
         const int ring = 2 * radius + 1;
-        float *rows = (float *)malloc((size_t)ring * w * 4 * sizeof(float));
+        float *rows = ensure_beauty_rows((size_t)ring * w * 4);
         if (!rows) {
             masks = NULL;
             smooth = whiten = rosy = 0.0f;
@@ -230,9 +289,16 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                 while (computed < high) {
                     ++computed;
                     int slot = computed % ring;
-                    beauty_h_row(bgra, width, height, computed, masks,
-                                 rows + (size_t)slot * w * 4, radius);
+                    if (!row_active[computed]) {
+                        memset(rows + (size_t)slot * w * 4, 0,
+                               w * 4 * sizeof(float));
+                    } else {
+                        beauty_h_row(bgra, width, height, computed, masks,
+                                     rows + (size_t)slot * w * 4, radius);
+                    }
                 }
+                if (!global_look && !row_active[y])
+                    continue;
                 int yl = y - radius;
                 if (yl < 0) yl = 0;
                 int yr = y + radius;
@@ -275,26 +341,30 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                     r += (br - r) * blend;
                     g += (bg - g) * blend;
                     bl += (bb - bl) * blend;
-                    float lift = 0.35f * whiten * mask;
-                    r = r + (1.0f - (1.0f - r) * (1.0f - lift) - r) * 0.90f;
-                    g = g + (1.0f - (1.0f - g) * (1.0f - lift) - g) * 0.90f;
-                    bl = bl + (1.0f - (1.0f - bl) * (1.0f - lift) - bl) * 0.90f;
+                    // 1 - (1 - r) * (1 - lift) - r == (1 - r) * lift:
+                    // r + (1 - r) * lift * 0.90.
+                    float lift = 0.35f * whiten * mask * 0.90f;
+                    r += (1.0f - r) * lift;
+                    g += (1.0f - g) * lift;
+                    bl += (1.0f - bl) * lift;
                     float add = rosy * mask * 0.85f;
                     r += 0.10f * add;
                     g += 0.015f * add;
                     bl += 0.035f * add;
-                    r = clampf(r, 0.0f, 1.0f);
-                    g = clampf(g, 0.0f, 1.0f);
-                    bl = clampf(bl, 0.0f, 1.0f);
-                    apply_look(&r, &g, &bl, warmth, saturation, mode);
-                    px[0] = (uint8_t)(clampf(bl, 0.0f, 1.0f) * 255.0f + 0.5f);
-                    px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-                    px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    if (global_look) {
+                        apply_look(&r, &g, &bl, warmth, saturation, mode);
+                    } else {
+                        r = clampf(r, 0.0f, 1.0f);
+                        g = clampf(g, 0.0f, 1.0f);
+                        bl = clampf(bl, 0.0f, 1.0f);
+                    }
+                    px[0] = (uint8_t)(bl * 255.0f + 0.5f);
+                    px[1] = (uint8_t)(g * 255.0f + 0.5f);
+                    px[2] = (uint8_t)(r * 255.0f + 0.5f);
                     px[3] = 255;
                 }
             }
         }
-        free(rows);
     }
     if (!masks) {
         for (size_t y = 0; y < h; ++y) {

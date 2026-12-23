@@ -424,7 +424,7 @@ pub fn serve(args: &Args, mut stdout: File) -> Result<(), String> {
                     empty_streak = 0;
                 } else if !cached_faces.is_empty() {
                     empty_streak += 1;
-                    if empty_streak >= 2 {
+                    if empty_streak >= 6 {
                         cached_faces.clear();
                     }
                 }
