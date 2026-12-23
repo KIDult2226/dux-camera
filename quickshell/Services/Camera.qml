@@ -11,8 +11,11 @@ Singleton {
     id: root
 
     property var cameras: []
+    property string camerasSignature: ""
     property string cameraId: ""
     property string cameraName: ""
+    property bool userSelectedCamera: false
+    property bool cameraListBusy: false
     property bool opening: false
     property bool streaming: false
     property bool recording: false
@@ -57,6 +60,12 @@ Singleton {
     property bool focusRingVisible: false
     property real focusX: 0
     property real focusY: 0
+    property string focusState: "idle"
+    property string focusStatusText: ""
+    property int focusSeq: 0
+    property bool compareOriginal: false
+    property string faceRectsSignature: ""
+    property string faceError: ""
 
     signal toast(string text)
     signal focusRequested(real x, real y)
@@ -68,25 +77,83 @@ Singleton {
         return c ? displayName(c) : (cameraId !== "" ? cameraId : "相机");
     }
 
-    function currentCamera() {
-        for (const camera of root.cameras) {
-            if (camera.id === root.cameraId)
+    function findCamera(list, id) {
+        if (!id || !Array.isArray(list))
+            return null;
+        for (const camera of list) {
+            if (camera && camera.id === id)
                 return camera;
         }
-        return root.cameras.length > 0 ? root.cameras[0] : null;
+        return null;
+    }
+
+    function currentCamera() {
+        const found = root.findCamera(root.cameras, root.cameraId);
+        if (found)
+            return found;
+        return root.preferredCamera(root.cameras);
+    }
+
+    function isMainBack(camera) {
+        return Boolean(camera && camera.facing === "back" && camera.role === "main");
+    }
+
+    function isAuxiliary(camera) {
+        return Boolean(camera && (camera.role === "auxiliary" ||
+            (!camera.role && String(camera.id || "").indexOf("ov02b10") >= 0)));
+    }
+
+    function sensorLabel(camera) {
+        const id = String(camera && camera.id ? camera.id : "");
+        if (id.indexOf("ov13b10") >= 0)
+            return "OV13B10";
+        if (id.indexOf("ov02b10") >= 0)
+            return "OV02B10";
+        if (id.indexOf("sc820acs") >= 0)
+            return "SC820ACS";
+        return String(camera && camera.name ? camera.name : id);
     }
 
     function displayName(camera) {
         if (!camera)
             return "相机";
         const id = String(camera.id || "");
-        if (id.indexOf("sc820acs") >= 0)
-            return "前置 · SC820ACS";
-        if (id.indexOf("ov13b10") >= 0)
-            return "后置主摄 · OV13B10";
-        if (id.indexOf("ov02b10") >= 0)
-            return "后置广角 · OV02B10";
-        return String(camera.name || id) + (camera.facing === "front" ? " · 前置" : (camera.facing === "back" ? " · 后置" : ""));
+        const facing = String(camera.facing || "");
+        const role = String(camera.role || "");
+        const sensor = root.sensorLabel(camera);
+        if (facing === "front" || id.indexOf("sc820acs") >= 0)
+            return "前置 · " + sensor;
+        if (facing === "external")
+            return "外接 · " + sensor;
+        if (facing === "back") {
+            if (role === "main" || id.indexOf("ov13b10") >= 0)
+                return "后置主摄 · " + sensor;
+            if (role === "ultrawide")
+                return "后置超广角 · " + sensor;
+            if (role === "telephoto")
+                return "后置长焦 · " + sensor;
+            if (root.isAuxiliary(camera))
+                return "后置副摄 · " + sensor;
+            return "后置 · " + sensor;
+        }
+        return sensor;
+    }
+
+    function preferredCamera(list) {
+        // A late-probed main camera wins over an auto-selected auxiliary.
+        for (const camera of list) {
+            if (root.isMainBack(camera))
+                return camera;
+        }
+        for (const camera of list) {
+            if (camera && camera.facing === "back" && !root.isAuxiliary(camera))
+                return camera;
+        }
+        for (const camera of list) {
+            if (camera && camera.facing === "back")
+                return camera;
+        }
+        return list.length > 0 ? list[0] : null;
     }
 
     function registerEvents() {
@@ -118,6 +185,13 @@ Singleton {
             root.sensorHeight = data.height || root.sensorHeight;
             root.lensAvailable = Boolean(data.lens);
         });
+        Backend.subscribe("camera.focus.done", _data => {
+            if (root.focusState !== "scanning")
+                return;
+            focusTimeoutTimer.stop();
+            root.focusState = "done";
+            root.focusStatusText = "对焦完成";
+        });
         Backend.subscribe("camera.closed", _data => {
             root.streaming = false;
             root.opening = false;
@@ -132,13 +206,25 @@ Singleton {
             root.sceneId = -1;
             root.sceneLabel = "场景未识别";
             root.faceRects = [];
+            root.faceRectsSignature = "[]";
             root.faceBusy = false;
+            root.faceError = "";
+            root.focusState = "idle";
+            root.focusStatusText = "";
+            root.focusSeq += 1;
+            focusTimeoutTimer.stop();
         });
         Backend.subscribe("camera.failed", data => {
             root.opening = false;
             root.streaming = false;
             root.recording = false;
             root.recordingBusy = false;
+            root.faceRects = [];
+            root.faceRectsSignature = "[]";
+            root.faceBusy = false;
+            root.focusState = "idle";
+            root.focusStatusText = "";
+            focusTimeoutTimer.stop();
             root.errorMessage = data && data.error ? String(data.error) : "相机发生错误";
             root.toast(root.errorMessage);
         });
@@ -240,40 +326,49 @@ Singleton {
     }
 
     function refreshCameras() {
-        if (!Backend.connected)
+        if (!Backend.connected || root.cameraListBusy)
             return;
+        root.cameraListBusy = true;
         Backend.call("camera.list", null, res => {
+            root.cameraListBusy = false;
             if (res.error) {
                 root.errorMessage = String(res.error);
                 return;
             }
             const list = Array.isArray(res) ? res : [];
-            root.cameras = list;
+            const signature = JSON.stringify(list);
+            if (signature !== root.camerasSignature) {
+                root.camerasSignature = signature;
+                root.cameras = list;
+            }
             if (list.length === 0) {
                 root.errorMessage = "Braun 没有发现相机";
                 return;
             }
-            const existing = root.currentCamera();
-            if (root.cameraId === "" || !existing || existing.id !== root.cameraId) {
-                let chosen = null;
-                for (const camera of list) {
-                    if (camera.facing === "back" && camera.role === "main") {
-                        chosen = camera;
-                        break;
-                    }
-                }
-                if (!chosen) {
-                    for (const camera of list) {
-                        if (camera.facing === "back") {
-                            chosen = camera;
-                            break;
-                        }
-                    }
-                }
-                if (!chosen)
-                    chosen = list[0];
-                root.openCamera(chosen.id);
+            // Never switch away from an active recording; the timer retries
+            // once recording stops.
+            if (root.recording)
+                return;
+            const current = root.findCamera(list, root.cameraId);
+            if (root.userSelectedCamera) {
+                if (current)
+                    return;
+                // The manually selected camera disappeared: fall back to the
+                // preferred camera and resume automatic selection.
+                root.userSelectedCamera = false;
             }
+            const main = list.find(camera => root.isMainBack(camera));
+            if (current) {
+                if (!main || root.isMainBack(current))
+                    return;
+                // Auto-selected auxiliary/front camera: upgrade to the main
+                // camera that just appeared.
+                root.openCamera(main.id);
+                return;
+            }
+            const chosen = root.preferredCamera(list);
+            if (chosen)
+                root.openCamera(chosen.id);
         });
     }
 
@@ -287,8 +382,16 @@ Singleton {
         root.frameSeq = 0;
         root.previewWidth = 0;
         root.previewHeight = 0;
+        root.faceRects = [];
+        root.faceRectsSignature = "[]";
+        root.faceBusy = false;
+        root.faceError = "";
+        root.focusState = "idle";
+        root.focusStatusText = "";
+        root.focusSeq += 1;
+        focusTimeoutTimer.stop();
         root.cameraId = id;
-        const selected = currentCamera();
+        const selected = root.findCamera(root.cameras, id);
         root.cameraName = selected ? displayName(selected) : id;
         Backend.call("camera.open", {
             "id": id
@@ -319,12 +422,19 @@ Singleton {
             }
         }
         const next = root.cameras[(index + 1) % root.cameras.length];
-        if (next)
+        if (next) {
+            root.userSelectedCamera = true;
             root.openCamera(next.id);
+        }
     }
 
     function setCamera(id) {
-        if (id !== root.cameraId && !root.opening)
+        if (root.opening)
+            return;
+        if (!root.findCamera(root.cameras, id))
+            return;
+        root.userSelectedCamera = true;
+        if (id !== root.cameraId)
             root.openCamera(id);
     }
 
@@ -370,7 +480,7 @@ Singleton {
 
     function beautyPayload() {
         return {
-            "enabled": SettingsData.beautyEnabled,
+            "enabled": SettingsData.beautyEnabled && !root.compareOriginal,
             "smooth": SettingsData.beautySmooth,
             "whiten": SettingsData.beautyWhiten,
             "rosy": SettingsData.beautyRosy,
@@ -380,11 +490,11 @@ Singleton {
 
     function effectsPayload() {
         return {
-            "stock_filter": SettingsData.stockFilter,
+            "stock_filter": root.compareOriginal ? -1 : SettingsData.stockFilter,
             "filter_strength": 10,
-            "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
+            "bokeh": !root.compareOriginal && SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
             "beauty": root.beautyPayload(),
-            "denoise": true
+            "denoise": !root.compareOriginal
         };
     }
 
@@ -405,11 +515,11 @@ Singleton {
             return;
         }
         root.photoBusy = true;
-        const bokeh = root.mode === "portrait" && SettingsData.stockBokeh;
+        const bokeh = !root.compareOriginal && root.mode === "portrait" && SettingsData.stockBokeh;
         Backend.call("camera.shoot", {
             "beauty": root.beautyPayload(),
             "bokeh": bokeh,
-            "stock_filter": SettingsData.stockFilter,
+            "stock_filter": root.compareOriginal ? -1 : SettingsData.stockFilter,
             "filter_strength": 10
         }, res => {
             if (res.error) {
@@ -436,11 +546,10 @@ Singleton {
                 "gop": 60,
                 "audio": SettingsData.recordAudio,
                 "beauty": root.beautyPayload(),
-                "stock_filter": SettingsData.stockFilter,
+                "stock_filter": root.compareOriginal ? -1 : SettingsData.stockFilter,
                 "filter_strength": 10,
-                "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
-                "beauty": root.beautyPayload(),
-                "denoise": true
+                "bokeh": !root.compareOriginal && SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
+                "denoise": !root.compareOriginal
             }, res => {
                 if (res.error) {
                     root.recordingBusy = false;
@@ -477,15 +586,59 @@ Singleton {
     }
 
     function focusAt(x, y) {
-        root.focusX = x;
-        root.focusY = y;
+        if (!root.streaming || root.opening)
+            return;
+        const nx = Number(x);
+        const ny = Number(y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny))
+            return;
+        const cx = Math.max(0.0, Math.min(1.0, nx));
+        const cy = Math.max(0.0, Math.min(1.0, ny));
+        root.focusX = cx;
+        root.focusY = cy;
         root.focusRingVisible = true;
-        root.focusRequested(x, y);
-        if (root.streaming)
-            Backend.call("camera.focus", {"x": x, "y": y}, res => {
-                if (res && res.fixed_focus)
-                    root.toast("定焦镜头 · 已锁定");
-            });
+        root.focusSeq += 1;
+        const seq = root.focusSeq;
+        if (root.lensAvailable) {
+            root.focusState = "scanning";
+            root.focusStatusText = "正在对焦扫描…";
+            focusTimeoutTimer.restart();
+        } else {
+            root.focusState = "pending";
+            root.focusStatusText = "";
+            focusTimeoutTimer.stop();
+        }
+        root.focusRequested(cx, cy);
+        Backend.call("camera.focus", {
+            "x": cx,
+            "y": cy
+        }, res => {
+            if (seq !== root.focusSeq)
+                return;
+            if (!res || res.error) {
+                focusTimeoutTimer.stop();
+                root.focusState = "error";
+                root.focusStatusText = "对焦失败";
+                root.toast("对焦失败");
+                return;
+            }
+            if (res.fixed_focus) {
+                focusTimeoutTimer.stop();
+                root.focusState = "fixed";
+                root.focusStatusText = "定焦镜头 · 已锁定";
+                root.toast("定焦镜头 · 已锁定");
+                return;
+            }
+            if (res.lens) {
+                root.focusState = "scanning";
+                root.focusStatusText = "正在对焦扫描…";
+                focusTimeoutTimer.restart();
+                return;
+            }
+            focusTimeoutTimer.stop();
+            root.focusState = "error";
+            root.focusStatusText = "对焦状态未知";
+        });
     }
 
     function setZoom(value) {
@@ -500,11 +653,42 @@ Singleton {
     function openGallery() {
         if (root.lastThumbPath !== "") {
             // Let the desktop's default image/gallery handler open the exact
-            // capture; fall back to Dux Gallery's IPC if xdg-open is absent.
+            // capture through xdg-open.
             Quickshell.execDetached(["xdg-open", root.lastThumbPath]);
             return;
         }
         Quickshell.execDetached(["dgallery"]);
+    }
+
+    function sanitizeFaceRects(list) {
+        const out = [];
+        if (!Array.isArray(list))
+            return out;
+        for (const face of list) {
+            if (!face)
+                continue;
+            const x = Number(face.x);
+            const y = Number(face.y);
+            const w = Number(face.w);
+            const h = Number(face.h);
+            if (![x, y, w, h].every(Number.isFinite))
+                continue;
+            const cx = Math.max(0.0, Math.min(1.0, x));
+            const cy = Math.max(0.0, Math.min(1.0, y));
+            const ex = Math.max(0.0, Math.min(1.0, x + w));
+            const ey = Math.max(0.0, Math.min(1.0, y + h));
+            const cw = ex - cx;
+            const ch = ey - cy;
+            if (cw <= 0.001 || ch <= 0.001)
+                continue;
+            out.push({
+                "x": cx,
+                "y": cy,
+                "w": cw,
+                "h": ch
+            });
+        }
+        return out;
     }
 
     function detectFaces() {
@@ -514,10 +698,20 @@ Singleton {
         Backend.call("algo.detect_faces", null, res => {
             root.faceBusy = false;
             if (!res || res.error) {
-                root.faceRects = [];
+                root.faceError = res && res.error ? String(res.error) : "";
+                if (root.faceRects.length > 0) {
+                    root.faceRectsSignature = "[]";
+                    root.faceRects = [];
+                }
                 return;
             }
-            root.faceRects = Array.isArray(res.faces) ? res.faces : [];
+            root.faceError = "";
+            const faces = root.sanitizeFaceRects(res.faces);
+            const signature = JSON.stringify(faces);
+            if (signature !== root.faceRectsSignature) {
+                root.faceRectsSignature = signature;
+                root.faceRects = faces;
+            }
         });
     }
 
@@ -569,6 +763,7 @@ Singleton {
     }
 
     onModeChanged: root.applyEffects()
+    onCompareOriginalChanged: root.applyEffects()
 
     Timer {
         id: hdrFirstTimer
@@ -610,6 +805,29 @@ Singleton {
         repeat: true
         running: root.ready
         onTriggered: root.detectFaces()
+    }
+
+    Timer {
+        id: focusTimeoutTimer
+        interval: 12000
+        onTriggered: {
+            if (root.focusState !== "scanning")
+                return;
+            root.focusState = "timeout";
+            root.focusStatusText = "对焦未确认 · 扫描超时";
+            root.toast("对焦扫描超时，请重新点击");
+        }
+    }
+
+    Timer {
+        id: cameraRefreshTimer
+        interval: 2500
+        repeat: true
+        running: Backend.connected
+        onTriggered: {
+            if (!root.opening)
+                root.refreshCameras();
+        }
     }
 
     Timer {

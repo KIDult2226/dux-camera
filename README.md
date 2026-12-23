@@ -9,9 +9,9 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **硬件录像**：直接 V4L2 `/dev/video16`（Iris 编码器）状态化 M2M，NV12 输入 → H.264/HEVC，内置纯 Rust MP4 封装（ftyp/moov/mdat、PTS/DTS、样本表）。无 ffmpeg/GStreamer 子进程。保存到 `~/Videos/DuxCamera/VID_*.mp4`。
 - **录像音频**：默认从 PipeWire/PulseAudio 默认输入源采集 48 kHz 立体声（`libpulse-simple` 直接进程内采集），`libfdk-aac` 编码 AAC-LC 128 kbps，写入 MP4 第二轨（mp4a/esds）；设置面板可关闭（`recordAudio`，关闭后仅视频轨）；CLI `record` 默认带音频，可用 `--no-audio` 关闭。
 - **录像期间拍照**：支持录像中抓拍 JPEG（`camera.shoot` 与录像并行），状态机防止重复触发。
-- **对焦反馈**：当前 `ov02b10`/`sc820acs` 均为定焦镜头（无 VCM），后端 `camera.focus` 返回 `fixed_focus:true` 而不报错；点击预览显示 1.5 s 聚焦环并 toast「定焦镜头 · 已锁定」。具备镜头的相机继续转发 Braun 对焦请求。
-- **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜）。
-- **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 先做 3×3 可分离亮度细节/色度降噪（`dx_denoise_bgra`），再应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润与暖阳/清透 look，预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且原生滤镜时不计算。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
+- **对焦反馈**：后端按 Braun `Opened.lens`（媒体图 `MEDIA_ENT_F_LENS` + `V4L2_CID_FOCUS_ABSOLUTE`）区分镜头。`lens:true`（如 OV13B10）时点击 ROI 把归一化坐标发给 Braun `Focus(x,y)` 对比度扫描，聚焦环持续显示「正在对焦扫描…」，Braun 无完成回包，12 s 未确认显示「对焦未确认 · 扫描超时」，绝不伪造锁定成功；发送失败显示「对焦失败」。`lens:false`（OV02B10/SC820ACS）返回 `fixed_focus:true`，显示 1.5 s 聚焦环与「定焦镜头 · 已锁定」说明。
+- **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜/原图对照）。相机列表每 2.5 s 刷新：有 `facing=back, role=main`（OV13B10）时自动优先选择，主摄晚到时从自动选中的副摄/前摄升级；手动切换后不再被刷新覆盖；OV02B10 显示为「后置副摄」或按 `role=ultrawide` 显示「后置超广角」，不冒充主摄。
+- **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 先做 3×3 可分离亮度降噪（`dx_denoise_bgra`，仅平滑亮度并保留 3/8 原始亮度细节，色度 R-Y/B-Y 不变，不跨边缘渗色），再应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润；默认 `natural` 不做全画面暖色/饱和度偏移，非皮肤像素保持不变，只有显式暖阳/清透滤镜才加全局 look。预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且无滤镜时不计算，「原图对照」开关同时停用美颜、降噪、虚化与原厂滤镜用于干净对照。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
 - **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览相同的皮肤蒙版/柔化/美白/红润/滤镜公式处理（`native/beauty.c`，-O3 -ffast-math）；录像使用 live 管线的同一处理后帧，不再重复烘焙。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
 
@@ -46,6 +46,8 @@ make -C plugins/duxcameraplugin OUT="$PWD/quickshell/Plugins/DuxCamera/libduxcam
 ```
 
 调试/自定义 QML 目录：`duxcamera run -c PATH`；只启动后端：`duxcamera backend [--socket PATH]`；IPC：`duxcamera ipc camera.list`、`duxcamera ipc camera.open id=ov02b10`；命令行硬件验证：`duxcamera list`、`duxcamera photo ov02b10 out.jpg`、`duxcamera record ov02b10 out.mp4 --seconds 3 --codec h264`、`duxcamera enc-test out.h264 --frames 60`。
+
+主机侧检查（不需要相机/板端）：`cargo check --locked`、`cargo test --locked`、`tests/qml/run.sh`（Qt6 offscreen + mock Backend 验证 Camera.qml 主摄选择/手动保持/对焦状态/原图对照/人脸框清洗/缩略图 `xdg-open`）。`src/stock.rs` 与 `src/face_haar.rs` 的公开样张测试由 `DUXCAMERA_TEST_FACE_BGRA` / `DUX_FACE_XML` 等环境变量启用。
 
 Arch 打包配方与 ARM64 源缓存流程见 `y900-local-pkgs/packages/dux-camera/`（板端 `build_local.py` 原生构建，不发布公共 CI）。
 

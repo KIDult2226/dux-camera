@@ -33,6 +33,11 @@ static inline float skin_mask(float r, float g, float b) {
 
 static inline void apply_look(float *r, float *g, float *b, float warmth,
                               float saturation, int mode) {
+    // Natural (mode 0) with neutral warmth/saturation is the identity look:
+    // leave every non-skin pixel untouched so beauty only edits the skin
+    // mask and never adds a global warm cast or saturation shift.
+    if (mode == 0 && fabsf(warmth) < 1e-6f && fabsf(saturation - 1.0f) < 1e-6f)
+        return;
     float cr = *r;
     float cg = *g;
     float cb = *b;
@@ -88,52 +93,52 @@ static uint16_t *ensure_denoise(size_t count) {
     return denoise_rows;
 }
 
-/// Fast edge-preserving-ish preview denoise: blur chroma fully and keep a
-/// fraction of the original luma detail. 3x3 binomial in two passes.
+/// Fast preview denoise: blur luminance with a 3x3 separable binomial while
+/// keeping a fraction of the original luma detail, and leave chroma
+/// (B-Y, G-Y, R-Y) untouched. Unlike a per-channel blur this cannot bleed
+/// colour across edges or desaturate high-chroma areas.
 void dx_denoise_bgra(uint8_t *bgra, int width, int height) {
     if (!bgra || width < 2 || height < 2)
         return;
     const size_t w = (size_t)width;
     const size_t h = (size_t)height;
-    uint16_t *rows = ensure_denoise(w * h * 3);
+    uint16_t *rows = ensure_denoise(w * h);
     if (!rows)
         return;
     for (size_t y = 0; y < h; ++y) {
         const uint8_t *row = bgra + y * w * 4;
-        uint16_t *dst = rows + y * w * 3;
+        uint16_t *dst = rows + y * w;
         for (size_t x = 0; x < w; ++x) {
             size_t xl = x > 0 ? x - 1 : 0;
             size_t xr = x + 1 < w ? x + 1 : w - 1;
             const uint8_t *pl = row + xl * 4;
             const uint8_t *pc = row + x * 4;
             const uint8_t *pr = row + xr * 4;
-            uint16_t *d = dst + x * 3;
-            d[0] = (uint16_t)(pl[0] + 2 * pc[0] + pr[0]);
-            d[1] = (uint16_t)(pl[1] + 2 * pc[1] + pr[1]);
-            d[2] = (uint16_t)(pl[2] + 2 * pc[2] + pr[2]);
+            int yl = (54 * pl[2] + 183 * pl[1] + 19 * pl[0]) >> 8;
+            int yc = (54 * pc[2] + 183 * pc[1] + 19 * pc[0]) >> 8;
+            int yr = (54 * pr[2] + 183 * pr[1] + 19 * pr[0]) >> 8;
+            dst[x] = (uint16_t)(yl + 2 * yc + yr);
         }
     }
     for (size_t y = 0; y < h; ++y) {
         size_t yu = y > 0 ? y - 1 : 0;
         size_t yd = y + 1 < h ? y + 1 : h - 1;
         uint8_t *row = bgra + y * w * 4;
-        const uint16_t *ru = rows + yu * w * 3;
-        const uint16_t *rc = rows + y * w * 3;
-        const uint16_t *rd = rows + yd * w * 3;
+        const uint16_t *ru = rows + yu * w;
+        const uint16_t *rc = rows + y * w;
+        const uint16_t *rd = rows + yd * w;
         for (size_t x = 0; x < w; ++x) {
-            const uint16_t *u = ru + x * 3;
-            const uint16_t *c = rc + x * 3;
-            const uint16_t *d = rd + x * 3;
-            int br = (int)((u[0] + 2 * c[0] + d[0] + 8) >> 4);
-            int bg = (int)((u[1] + 2 * c[1] + d[1] + 8) >> 4);
-            int bb = (int)((u[2] + 2 * c[2] + d[2] + 8) >> 4);
+            int yb = (int)((ru[x] + 2 * rc[x] + rd[x] + 8) >> 4);
             uint8_t *px = row + x * 4;
             int y0 = (54 * px[2] + 183 * px[1] + 19 * px[0]) >> 8;
-            int yb = (54 * br + 183 * bg + 19 * bb) >> 8;
-            int detail = (y0 - yb) * 3 / 8;
-            int r = br + detail;
-            int g = bg + detail;
-            int b = bb + detail;
+            // Keep 3/8 of the original luma detail over the blurred luma,
+            // applying the same delta to R/G/B so colour differences
+            // (R-Y, B-Y) stay exactly unchanged.
+            int delta = (yb - y0) * 5;
+            int adjust = delta >= 0 ? (delta + 4) / 8 : -((-delta + 4) / 8);
+            int b = (int)px[0] + adjust;
+            int g = (int)px[1] + adjust;
+            int r = (int)px[2] + adjust;
             px[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
             px[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
             px[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
@@ -186,12 +191,24 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
         }
     }
     if (masks) {
+        const int global_look = !(mode == 0 && fabsf(warmth) < 1e-6f
+                                  && fabsf(saturation - 1.0f) < 1e-6f);
         for (size_t y = 0; y < h; ++y) {
             const uint8_t *row = bgra + y * w * 4;
             for (size_t x = 0; x < w; ++x) {
-                float bl = row[x * 4 + 0] * (1.0f / 255.0f);
-                float g = row[x * 4 + 1] * (1.0f / 255.0f);
-                float r = row[x * 4 + 2] * (1.0f / 255.0f);
+                const int bi = row[x * 4 + 0];
+                const int gi = row[x * 4 + 1];
+                const int ri = row[x * 4 + 2];
+                // Cheap, conservative rejection before the float mask:
+                // skin_mask requires r > g > b, y > 0.04 and cb < -0.04.
+                const int yi = (54 * ri + 183 * gi + 19 * bi) >> 8;
+                if (!(ri > gi && gi > bi && yi > 8 && bi + 14 < yi)) {
+                    masks[y * w + x] = 0.0f;
+                    continue;
+                }
+                float bl = bi * (1.0f / 255.0f);
+                float g = gi * (1.0f / 255.0f);
+                float r = ri * (1.0f / 255.0f);
                 masks[y * w + x] = skin_mask(r, g, bl);
             }
         }
@@ -226,6 +243,21 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                 uint8_t *row = bgra + (size_t)y * w * 4;
                 const float *maskrow = masks + (size_t)y * w;
                 for (size_t x = 0; x < w; ++x) {
+                    const float mask = maskrow[x];
+                    uint8_t *px = row + x * 4;
+                    if (mask <= 0.0001f) {
+                        if (!global_look)
+                            continue;
+                        float bl = px[0] * (1.0f / 255.0f);
+                        float g = px[1] * (1.0f / 255.0f);
+                        float r = px[2] * (1.0f / 255.0f);
+                        apply_look(&r, &g, &bl, warmth, saturation, mode);
+                        px[0] = (uint8_t)(clampf(bl, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        px[3] = 255;
+                        continue;
+                    }
                     float hp = prev[x * 4 + 3];
                     float hc = cur[x * 4 + 3];
                     float hn = next[x * 4 + 3];
@@ -234,11 +266,9 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                     float br = (a * prev[x * 4 + 0] + b * cur[x * 4 + 0] + a * next[x * 4 + 0]) * inv;
                     float bg = (a * prev[x * 4 + 1] + b * cur[x * 4 + 1] + a * next[x * 4 + 1]) * inv;
                     float bb = (a * prev[x * 4 + 2] + b * cur[x * 4 + 2] + a * next[x * 4 + 2]) * inv;
-                    uint8_t *px = row + x * 4;
                     float bl = px[0] * (1.0f / 255.0f);
                     float g = px[1] * (1.0f / 255.0f);
                     float r = px[2] * (1.0f / 255.0f);
-                    float mask = maskrow[x];
                     float edge = 1.0f - smoothstepf(0.06f, 0.22f,
                         fabsf(luma(r, g, bl) - luma(br, bg, bb)));
                     float blend = smooth * mask * edge * 0.95f;

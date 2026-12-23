@@ -184,18 +184,19 @@ impl Backend {
             "camera.focus" => {
                 let x = param_f32(params, "x").ok_or_else(|| "missing x".to_string())?;
                 let y = param_f32(params, "y").ok_or_else(|| "missing y".to_string())?;
-                let lens = self
-                    .camera
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_ref()
-                    .map(|active| active.lens.load(Ordering::Relaxed))
-                    .unwrap_or(false);
+                let (x, y) = normalize_focus_roi(x, y);
+                let lens = {
+                    let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(active) = guard.as_ref() else {
+                        return Err("no camera is open".into());
+                    };
+                    active.lens.load(Ordering::Relaxed)
+                };
                 if !lens {
-                    return Ok(json!({"ok": true, "fixed_focus": true, "lens": false}));
+                    return Ok(focus_result(false, x, y));
                 }
                 self.send_request(&Request::Focus(x, y), &[])?;
-                Ok(json!({"ok": true, "fixed_focus": false, "lens": true}))
+                Ok(focus_result(true, x, y))
             }
             "camera.zoom" => {
                 let zoom = param_f32(params, "zoom").unwrap_or(1.0).max(1.0);
@@ -619,6 +620,30 @@ impl Backend {
     }
 }
 
+/// Focus requests carry a normalized point of the preview (0..1 across and
+/// down), like Braun's `Focus(x, y)`. Clamp mis-mapped taps instead of
+/// sending out-of-range coordinates to the scan ROI.
+fn normalize_focus_roi(x: f32, y: f32) -> (f32, f32) {
+    (
+        if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 },
+        if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.5 },
+    )
+}
+
+/// Braun has no completion reply for a contrast sweep; the backend only
+/// reports whether the request was forwarded to a lens camera or the
+/// camera is fixed-focus. The UI shows a scan state for `lens: true` and
+/// never claims a successful lock.
+fn focus_result(lens: bool, x: f32, y: f32) -> Value {
+    json!({
+        "ok": true,
+        "lens": lens,
+        "fixed_focus": !lens,
+        "x": x,
+        "y": y,
+    })
+}
+
 fn parse_live_effects(params: &Value, current: &LiveEffects) -> LiveEffects {
     let stock_filter = match params.get("stock_filter") {
         Some(value) => value
@@ -882,6 +907,14 @@ fn handle_reply(
             emit_to(subscribers, "photo.captured", json!({"shot": shot}));
             true
         }
+        Reply::Focused { x, y, position } => {
+            emit_to(
+                subscribers,
+                "camera.focus.done",
+                json!({"x": x, "y": y, "position": position}),
+            );
+            true
+        }
         Reply::Saved(shot) => {
             let job = shot_jobs
                 .lock()
@@ -1073,4 +1106,43 @@ pub fn default_video_path() -> PathBuf {
     videos_dir()
         .join("DuxCamera")
         .join(format!("VID_{}.mp4", unix_timestamp()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_roi_is_clamped_normalized() {
+        assert_eq!(normalize_focus_roi(0.25, 0.75), (0.25, 0.75));
+        assert_eq!(normalize_focus_roi(-2.0, 3.0), (0.0, 1.0));
+        assert_eq!(normalize_focus_roi(f32::NAN, f32::INFINITY), (0.5, 0.5));
+    }
+
+    #[test]
+    fn fixed_focus_is_only_reported_without_a_lens() {
+        let fixed = focus_result(false, 0.5, 0.5);
+        assert_eq!(fixed["fixed_focus"], json!(true));
+        assert_eq!(fixed["lens"], json!(false));
+        let lens = focus_result(true, 0.25, 0.5);
+        assert_eq!(lens["fixed_focus"], json!(false));
+        assert_eq!(lens["lens"], json!(true));
+        assert_eq!(lens["x"], json!(0.25));
+        assert_eq!(lens["y"], json!(0.5));
+    }
+
+    #[test]
+    fn live_effects_keep_denoise_separate_from_beauty() {
+        let current = LiveEffects::default();
+        let next = parse_live_effects(
+            &json!({
+                "denoise": true,
+                "beauty": {"enabled": false, "smooth": 45, "whiten": 30, "rosy": 25, "filter": "natural"}
+            }),
+            &current,
+        );
+        assert!(next.denoise);
+        assert!(next.beauty.is_none(), "disabled beauty must not be applied");
+        assert!(next.active(), "denoise alone stays active");
+    }
 }

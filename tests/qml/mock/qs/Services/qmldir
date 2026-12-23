@@ -1,0 +1,3 @@
+module qs.Services
+singleton Backend 1.0 Backend.qml
+singleton Camera 1.0 Camera.qml

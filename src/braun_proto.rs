@@ -45,6 +45,13 @@ pub enum Reply {
     },
     Captured(u32),
     Saved(u32),
+    /// Braun's contrast focus sweep finished at `position` (motor units)
+    /// around the normalized preview point (x, y).
+    Focused {
+        x: f32,
+        y: f32,
+        position: u32,
+    },
     Failed(u32, String),
 }
 
@@ -133,6 +140,11 @@ impl Reply {
             3 => Reply::Captured(reader.u32()?),
             4 => Reply::Saved(reader.u32()?),
             5 => Reply::Failed(reader.u32()?, reader.rest()),
+            8 => Reply::Focused {
+                x: reader.f32()?,
+                y: reader.f32()?,
+                position: reader.u32()?,
+            },
             _ => return None,
         })
     }

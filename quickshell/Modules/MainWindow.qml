@@ -86,10 +86,26 @@ FloatingWindow {
             window.showToast(text);
         }
         function onFocusRequested(x, y) {
-            window.focusX = x;
-            window.focusY = y;
+            const p = previewSurface.framePoint(x, y);
+            window.focusX = p.x;
+            window.focusY = p.y;
             window.focusVisible = true;
-            focusTimer.restart();
+            if (Camera.focusState === "scanning")
+                focusTimer.stop();
+            else
+                focusTimer.restart();
+        }
+        function onFocusStateChanged() {
+            if (Camera.focusState === "idle") {
+                window.focusVisible = false;
+                focusTimer.stop();
+                return;
+            }
+            window.focusVisible = true;
+            if (Camera.focusState === "scanning")
+                focusTimer.stop();
+            else
+                focusTimer.restart();
         }
     }
 
@@ -237,10 +253,8 @@ FloatingWindow {
                     if (!Camera.streaming)
                         return;
                     const p = eventPoint.position;
-                    Camera.focusAt(
-                        Math.max(0, Math.min(1, p.x / Math.max(1, contentRoot.width))),
-                        Math.max(0, Math.min(1, p.y / Math.max(1, contentRoot.height)))
-                    );
+                    const n = previewSurface.normalizePoint(p.x, p.y);
+                    Camera.focusAt(n.x, n.y);
                 }
             }
 
@@ -265,10 +279,13 @@ FloatingWindow {
             visible: opacity > 0.01
             opacity: window.focusVisible ? 1 : 0
             scale: window.focusVisible ? 1.0 : 1.32
-            x: window.focusX * contentRoot.width - width / 2
-            y: window.focusY * contentRoot.height - height / 2
+            x: window.focusX - width / 2
+            y: window.focusY - height / 2
             width: 64
             height: 64
+            readonly property color markerColor:
+                Camera.focusState === "error" || Camera.focusState === "timeout"
+                    ? Theme.error : Style.primary
 
             Behavior on opacity {
                 enabled: !Style.reduceMotion
@@ -291,21 +308,43 @@ FloatingWindow {
                 border.color: Qt.rgba(1, 1, 1, 0.25)
             }
 
-            Rectangle { x: 0; y: 0; width: 14; height: 2.5; radius: 1; color: Style.primary }
-            Rectangle { x: 0; y: 0; width: 2.5; height: 14; radius: 1; color: Style.primary }
-            Rectangle { anchors.right: parent.right; y: 0; width: 14; height: 2.5; radius: 1; color: Style.primary }
-            Rectangle { anchors.right: parent.right; y: 0; width: 2.5; height: 14; radius: 1; color: Style.primary }
-            Rectangle { x: 0; anchors.bottom: parent.bottom; width: 14; height: 2.5; radius: 1; color: Style.primary }
-            Rectangle { x: 0; anchors.bottom: parent.bottom; width: 2.5; height: 14; radius: 1; color: Style.primary }
-            Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: 14; height: 2.5; radius: 1; color: Style.primary }
-            Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: 2.5; height: 14; radius: 1; color: Style.primary }
+            Rectangle { x: 0; y: 0; width: 14; height: 2.5; radius: 1; color: focusMarker.markerColor }
+            Rectangle { x: 0; y: 0; width: 2.5; height: 14; radius: 1; color: focusMarker.markerColor }
+            Rectangle { anchors.right: parent.right; y: 0; width: 14; height: 2.5; radius: 1; color: focusMarker.markerColor }
+            Rectangle { anchors.right: parent.right; y: 0; width: 2.5; height: 14; radius: 1; color: focusMarker.markerColor }
+            Rectangle { x: 0; anchors.bottom: parent.bottom; width: 14; height: 2.5; radius: 1; color: focusMarker.markerColor }
+            Rectangle { x: 0; anchors.bottom: parent.bottom; width: 2.5; height: 14; radius: 1; color: focusMarker.markerColor }
+            Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: 14; height: 2.5; radius: 1; color: focusMarker.markerColor }
+            Rectangle { anchors.right: parent.right; anchors.bottom: parent.bottom; width: 2.5; height: 14; radius: 1; color: focusMarker.markerColor }
 
             Rectangle {
                 anchors.centerIn: parent
                 width: 4
                 height: 4
                 radius: 2
-                color: Style.primary
+                color: focusMarker.markerColor
+            }
+
+            Rectangle {
+                visible: String(Camera.focusStatusText) !== ""
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.bottom
+                anchors.topMargin: 10
+                width: Math.min(260, contentRoot.width - 32)
+                height: focusStatusLabel.implicitHeight + 12
+                radius: 10
+                color: Theme.withAlpha(Theme.inverseSurface, 0.88)
+
+                StyledText {
+                    id: focusStatusLabel
+                    anchors.centerIn: parent
+                    width: Math.min(244, contentRoot.width - 48)
+                    horizontalAlignment: Text.AlignHCenter
+                    text: Camera.focusStatusText
+                    color: Theme.inverseOnSurface
+                    font.pixelSize: Style.fontSizeSmall
+                    wrapMode: Text.WordWrap
+                }
             }
         }
 

@@ -266,7 +266,7 @@ Rectangle {
                             width: Math.max(60, parent.width - 64)
                             spacing: 1
                             StyledText {
-                                text: "GPU 实时美颜"
+                                text: "实时美颜"
                                 color: Style.surfaceText
                                 font.pixelSize: Style.fontSizeSmall + 1
                                 font.weight: Style.fontWeightMedium
@@ -285,6 +285,46 @@ Rectangle {
                             onToggled: value => {
                                 SettingsData.beautyEnabled = value;
                                 SettingsData.save();
+                            }
+                        }
+                    }
+                }
+
+                // Original-frame comparison: bypass beauty, denoise, bokeh and stock filter
+                Rectangle {
+                    width: parent.width
+                    height: 52
+                    radius: 16
+                    color: Style.surfaceContainerHigh
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.leftMargin: 14
+                        anchors.rightMargin: 12
+
+                        Column {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: Math.max(60, parent.width - 64)
+                            spacing: 1
+                            StyledText {
+                                text: "原图对照"
+                                color: Style.surfaceText
+                                font.pixelSize: Style.fontSizeSmall + 1
+                                font.weight: Style.fontWeightMedium
+                            }
+                            StyledText {
+                                text: "同时停用美颜、降噪、虚化与滤镜"
+                                color: Style.surfaceVariantText
+                                font.pixelSize: Style.fontSizeXSmall
+                            }
+                        }
+
+                        DToggle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            hideText: true
+                            checked: Camera.compareOriginal
+                            onToggled: value => {
+                                Camera.compareOriginal = value;
                             }
                         }
                     }

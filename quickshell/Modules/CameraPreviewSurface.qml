@@ -22,6 +22,25 @@ Item {
     clip: true
     visible: Camera.framePath !== ""
 
+    // Map between surface coordinates and the visible (cover-cropped or
+    // letterboxed) preview frame, matching the SHM frame mapping so both
+    // tap-to-focus ROI and the focus reticle honor the crop.
+    function normalizePoint(x, y) {
+        const fx = (x - previewFrame.x) / Math.max(1, previewFrame.width);
+        const fy = (y - previewFrame.y) / Math.max(1, previewFrame.height);
+        return {
+            "x": Math.max(0.0, Math.min(1.0, fx)),
+            "y": Math.max(0.0, Math.min(1.0, fy))
+        };
+    }
+
+    function framePoint(nx, ny) {
+        return {
+            "x": previewFrame.x + Math.max(0.0, Math.min(1.0, nx)) * previewFrame.width,
+            "y": previewFrame.y + Math.max(0.0, Math.min(1.0, ny)) * previewFrame.height
+        };
+    }
+
     Item {
         id: stage
         anchors.fill: parent
@@ -51,7 +70,7 @@ Item {
             width: previewFrame.width
             height: previewFrame.height
             clip: true
-            visible: Camera.faceRects.length > 0
+            visible: Camera.streaming && Camera.faceRects.length > 0
             z: 5
 
             Repeater {
@@ -65,6 +84,7 @@ Item {
                     y: modelData.y * faceOverlay.height
                     width: modelData.w * faceOverlay.width
                     height: modelData.h * faceOverlay.height
+                    visible: width > 4 && height > 4
 
                     // Subtle translucent inner stroke
                     Rectangle {

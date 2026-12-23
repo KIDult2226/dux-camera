@@ -1,0 +1,2 @@
+module qs.DCommon.Common
+singleton Dummy 1.0 Dummy.qml
