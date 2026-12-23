@@ -153,10 +153,13 @@ impl BeautySettings {
             .get("filter")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("natural");
-        let (filter_mode, warmth) = match filter {
-            "warm" => (1u8, 0.6f32),
-            "zrdy" => (2u8, 0.25f32),
-            _ => (0u8, 0.18f32),
+        // "natural" (and unknown names) must be neutral: skin-mask
+        // smooth/whiten/rosy only, without a global warm cast or saturation
+        // shift. Only the explicit warm/zrdy looks add a full-frame look.
+        let (filter_mode, warmth, saturation) = match filter {
+            "warm" => (1u8, 0.6f32, 1.02f32),
+            "zrdy" => (2u8, 0.25f32, 1.02f32),
+            _ => (0u8, 0.0f32, 1.0f32),
         };
         let active = smooth > 0.001 || whiten > 0.001 || rosy > 0.001 || filter_mode != 0;
         if !active {
@@ -167,7 +170,7 @@ impl BeautySettings {
             whiten: whiten.clamp(0.0, 1.0),
             rosy: rosy.clamp(0.0, 1.0),
             warmth,
-            saturation: 1.02,
+            saturation,
             filter_mode,
             active: true,
         })
@@ -220,5 +223,221 @@ impl BeautySettings {
             .map(|&c| c as u8)
             .collect();
         Err(format!("beauty jpeg: {}", String::from_utf8_lossy(&bytes).trim()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fill(w: usize, h: usize, b: u8, g: u8, r: u8) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 4];
+        for px in out.chunks_exact_mut(4) {
+            px.copy_from_slice(&[b, g, r, 255]);
+        }
+        out
+    }
+
+    fn luma(px: &[u8]) -> i32 {
+        (54 * px[2] as i32 + 183 * px[1] as i32 + 19 * px[0] as i32) >> 8
+    }
+
+    fn luma_variance(buf: &[u8]) -> f64 {
+        let values: Vec<f64> = buf.chunks_exact(4).map(|px| luma(px) as f64).collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64
+    }
+
+    #[test]
+    fn natural_filter_is_color_neutral_outside_skin() {
+        let settings = BeautySettings::from_json(&json!({
+            "enabled": true,
+            "smooth": 45,
+            "whiten": 30,
+            "rosy": 25,
+            "filter": "natural"
+        }))
+        .expect("natural beauty active");
+        assert_eq!(settings.filter_mode, 0);
+        assert_eq!(settings.warmth, 0.0);
+        assert_eq!(settings.saturation, 1.0);
+
+        let (w, h) = (16, 8);
+        let mut frame = fill(w, h, 200, 80, 20);
+        for px in frame.chunks_exact_mut(4).enumerate() {
+            if px.0 % w >= w / 2 {
+                px.1.copy_from_slice(&[120, 150, 200, 255]);
+            }
+        }
+        let before = frame.clone();
+        settings.apply_bgra(&mut frame, w, h);
+        for y in 0..h {
+            for x in 0..w / 2 {
+                let i = (y * w + x) * 4;
+                assert_eq!(
+                    &frame[i..i + 4],
+                    &before[i..i + 4],
+                    "non-skin pixel ({x},{y}) changed by natural beauty"
+                );
+            }
+        }
+        let changed_skin = (0..h).any(|y| {
+            let i = (y * w + w * 3 / 4) * 4;
+            frame[i..i + 4] != before[i..i + 4]
+        });
+        assert!(changed_skin, "skin-masked beauty must remain visible");
+    }
+
+    #[test]
+    fn natural_filter_has_no_global_warm_or_saturation_shift() {
+        let settings = BeautySettings {
+            smooth: 0.45,
+            whiten: 0.3,
+            rosy: 0.25,
+            warmth: 0.0,
+            saturation: 1.0,
+            filter_mode: 0,
+            active: true,
+        };
+        for &(b, g, r) in &[(200u8, 80u8, 20u8), (40, 180, 40), (128, 128, 128)] {
+            let (w, h) = (8, 8);
+            let mut frame = fill(w, h, b, g, r);
+            let before = frame.clone();
+            settings.apply_bgra(&mut frame, w, h);
+            assert_eq!(frame, before, "neutral look changed non-skin color ({b},{g},{r})");
+        }
+    }
+
+    #[test]
+    fn explicit_filters_and_disable_path_stay_intact() {
+        let warm = BeautySettings::from_json(&json!({
+            "enabled": true,
+            "smooth": 0,
+            "whiten": 0,
+            "rosy": 0,
+            "filter": "warm"
+        }))
+        .expect("warm filter active");
+        assert_eq!(warm.filter_mode, 1);
+        assert!(warm.warmth > 0.5);
+        assert!(warm.saturation > 1.0);
+
+        assert!(BeautySettings::from_json(&json!({
+            "enabled": false,
+            "smooth": 45,
+            "whiten": 30,
+            "rosy": 25,
+            "filter": "natural"
+        }))
+        .is_none());
+        assert!(BeautySettings::from_json(&json!({
+            "enabled": true,
+            "smooth": 0,
+            "whiten": 0,
+            "rosy": 0,
+            "filter": "natural"
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn denoise_reduces_luma_noise_and_preserves_chroma() {
+        let (w, h) = (16, 16);
+        let mut frame = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let noise = if (x + y) % 2 == 0 { 9u8 } else { 0u8 };
+                let i = (y * w + x) * 4;
+                frame[i..i + 4].copy_from_slice(&[
+                    60 + noise,
+                    80 + noise,
+                    120 + noise,
+                    255,
+                ]);
+            }
+        }
+        let before = frame.clone();
+        let before_var = luma_variance(&before);
+        denoise_bgra(&mut frame, w, h);
+        let after_var = luma_variance(&frame);
+        assert!(
+            after_var < before_var * 0.5,
+            "luma noise not reduced: {before_var} -> {after_var}"
+        );
+        for (old, new) in before.chunks_exact(4).zip(frame.chunks_exact(4)) {
+            assert_eq!(
+                old[2] as i32 - old[1] as i32,
+                new[2] as i32 - new[1] as i32,
+                "luma-only denoise must keep R-G unchanged"
+            );
+            assert_eq!(
+                old[0] as i32 - old[1] as i32,
+                new[0] as i32 - new[1] as i32,
+                "luma-only denoise must keep B-G unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn denoise_keeps_high_contrast_texture_detail() {
+        let (w, h) = (16, 16);
+        let mut frame = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 80u8 } else { 160u8 };
+                let i = (y * w + x) * 4;
+                frame[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let before: Vec<i32> = frame.chunks_exact(4).map(luma).collect();
+        let before_contrast = before.iter().max().unwrap() - before.iter().min().unwrap();
+        denoise_bgra(&mut frame, w, h);
+        let after: Vec<i32> = frame.chunks_exact(4).map(luma).collect();
+        let after_contrast = after.iter().max().unwrap() - after.iter().min().unwrap();
+        assert_eq!(before_contrast, 80);
+        assert!(
+            after_contrast >= 24,
+            "denoise flattened texture contrast: {before_contrast} -> {after_contrast}"
+        );
+        assert!(
+            after_contrast < before_contrast,
+            "denoise must reduce luma noise contrast"
+        );
+        // A flat area is already noise-free and must stay exactly unchanged.
+        let mut flat = fill(8, 8, 90, 110, 130);
+        let original = flat.clone();
+        denoise_bgra(&mut flat, 8, 8);
+        assert_eq!(flat, original, "denoise changed a flat area");
+    }
+
+    #[test]
+    fn denoise_does_not_bleed_color_across_edges() {
+        let (w, h) = (16, 8);
+        let mut frame = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if x < w / 2 {
+                    frame[i..i + 4].copy_from_slice(&[80, 80, 140, 255]);
+                } else {
+                    frame[i..i + 4].copy_from_slice(&[140, 80, 80, 255]);
+                }
+            }
+        }
+        let before = frame.clone();
+        denoise_bgra(&mut frame, w, h);
+        for (old, new) in before.chunks_exact(4).zip(frame.chunks_exact(4)) {
+            assert_eq!(
+                old[2] as i32 - old[1] as i32,
+                new[2] as i32 - new[1] as i32,
+                "red/blue edge bled chroma"
+            );
+            assert_eq!(
+                old[0] as i32 - old[1] as i32,
+                new[0] as i32 - new[1] as i32,
+                "blue/red edge bled chroma"
+            );
+        }
     }
 }

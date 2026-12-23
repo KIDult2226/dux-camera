@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -248,48 +248,17 @@ pub fn bst_detect_faces_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Val
     if w == 0 || h == 0 {
         return Err("invalid preview frame".into());
     }
-    let input = temp_path("nv12");
-    std::fs::write(&input, &nv12).map_err(|e| format!("write faces input: {e}"))?;
-    let cascade = bst_assets_dir().join("face.xml");
-    let args = vec![
-        "--width".into(),
-        w.to_string(),
-        "--height".into(),
-        h.to_string(),
-        "--input".into(),
-        input.to_string_lossy().into_owned(),
-        "--face-cascade".into(),
-        cascade.to_string_lossy().into_owned(),
-    ];
-    let result = run_bst_json("faces", &args, &[]);
-    let _ = std::fs::remove_file(&input);
-    let value = result?;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("face detection failed")
-            .to_string());
-    }
     let mut faces = Vec::new();
-    if let Some(list) = value.get("faces").and_then(Value::as_array) {
-        for face in list {
-            let Some(rect) = face.as_array() else { continue };
-            if rect.len() != 4 { continue; }
-            let (Some(x), Some(y), Some(fw), Some(fh)) = (
-                rect[0].as_f64(),
-                rect[1].as_f64(),
-                rect[2].as_f64(),
-                rect[3].as_f64(),
-            ) else { continue };
-            // Return normalized coordinates so the UI is independent of the
-            // downscale used for Haar detection.
-            faces.push(json!({
-                "x": (x / w as f64).clamp(0.0, 1.0),
-                "y": (y / h as f64).clamp(0.0, 1.0),
-                "w": (fw / w as f64).clamp(0.0, 1.0),
-                "h": (fh / h as f64).clamp(0.0, 1.0),
-            }));
+    for (x, y, fw, fh) in detect_faces_nv12(w as u32, h as u32, &nv12)? {
+        if let Some(face) = normalize_face_rect(
+            x as f64,
+            y as f64,
+            fw as f64,
+            fh as f64,
+            w as f64,
+            h as f64,
+        ) {
+            faces.push(face);
         }
     }
     Ok(json!({
@@ -299,6 +268,171 @@ pub fn bst_detect_faces_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Val
         "frame_width": width,
         "frame_height": height,
     }))
+}
+
+/// Clamp a Haar pixel rectangle into the frame and return the normalized
+/// `x/y/w/h` box the QML overlay maps onto the preview frame.
+fn normalize_face_rect(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    frame_w: f64,
+    frame_h: f64,
+) -> Option<Value> {
+    if !frame_w.is_finite()
+        || !frame_h.is_finite()
+        || frame_w <= 0.0
+        || frame_h <= 0.0
+        || !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return None;
+    }
+    let x0 = x.clamp(0.0, frame_w);
+    let y0 = y.clamp(0.0, frame_h);
+    let x1 = (x + w).clamp(x0, frame_w);
+    let y1 = (y + h).clamp(y0, frame_h);
+    let nw = (x1 - x0) / frame_w;
+    let nh = (y1 - y0) / frame_h;
+    if nw <= 0.0 || nh <= 0.0 {
+        return None;
+    }
+    Some(json!({
+        "x": x0 / frame_w,
+        "y": y0 / frame_h,
+        "w": nw,
+        "h": nh,
+    }))
+}
+
+struct FaceWorker {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for FaceWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl FaceWorker {
+    fn spawn() -> Result<Self, String> {
+        let helper = bst_helper_path().ok_or_else(|| "duxcamera-bst helper 未安装".to_string())?;
+        let cascade = bst_assets_dir().join("face.xml");
+        if !cascade.is_file() {
+            return Err(format!("缺少人脸级联：{}", cascade.display()));
+        }
+        let root = StockDetector::root();
+        let libs = StockDetector::libs_dir(&root);
+        let shims = StockDetector::shims_dir(&root);
+        let assets = bst_assets_dir();
+        let library_path = format!(
+            "{}:{}{}",
+            shims.display(),
+            libs.display(),
+            std::env::var("LD_LIBRARY_PATH")
+                .map(|v| format!(":{v}"))
+                .unwrap_or_default()
+        );
+        let preload = format!("{}/liblog.so:/usr/lib/libm.so.6", shims.display());
+        let mut child = Command::new(&helper)
+            .arg("serve-faces")
+            .arg("--lib-dir")
+            .arg(&libs)
+            .arg("--assets-dir")
+            .arg(&assets)
+            .arg("--face-cascade")
+            .arg(&cascade)
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("LD_PRELOAD", preload)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn {} serve-faces: {e}", helper.display()))?;
+        let stdin = child.stdin.take().ok_or("faces helper stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("faces helper stdout unavailable")?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn detect(
+        &mut self,
+        width: u32,
+        height: u32,
+        nv12: &[u8],
+    ) -> Result<Vec<(i32, i32, i32, i32)>, String> {
+        let need = width as usize * height as usize * 3 / 2;
+        if width == 0 || height == 0 || nv12.len() < need {
+            return Err("invalid face frame".into());
+        }
+        self.stdin
+            .write_all(&width.to_le_bytes())
+            .and_then(|_| self.stdin.write_all(&height.to_le_bytes()))
+            .and_then(|_| self.stdin.write_all(&nv12[..need]))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("faces helper write: {e}"))?;
+        let mut count_bytes = [0u8; 4];
+        self.stdout
+            .read_exact(&mut count_bytes)
+            .map_err(|e| format!("faces helper response: {e}"))?;
+        let count = u32::from_le_bytes(count_bytes) as usize;
+        if count > 64 {
+            return Err(format!("faces helper returned {count} faces"));
+        }
+        let mut bytes = vec![0u8; count * 16];
+        if count > 0 {
+            self.stdout
+                .read_exact(&mut bytes)
+                .map_err(|e| format!("faces helper payload: {e}"))?;
+        }
+        let mut faces = Vec::with_capacity(count);
+        for chunk in bytes.chunks_exact(16) {
+            faces.push((
+                i32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                i32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                i32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                i32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+            ));
+        }
+        Ok(faces)
+    }
+}
+
+fn face_worker() -> &'static Mutex<Option<FaceWorker>> {
+    static WORKER: OnceLock<Mutex<Option<FaceWorker>>> = OnceLock::new();
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+/// Run the persistent Haar face worker on an NV12 frame. Keeping the helper
+/// and parsed cascade alive avoids a process spawn + XML parse every poll.
+fn detect_faces_nv12(
+    width: u32,
+    height: u32,
+    nv12: &[u8],
+) -> Result<Vec<(i32, i32, i32, i32)>, String> {
+    let mut guard = face_worker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(FaceWorker::spawn()?);
+    }
+    let result = guard.as_mut().expect("faces worker spawned").detect(width, height, nv12);
+    if result.is_err() {
+        *guard = None;
+    }
+    result
 }
 
 pub fn bst_filter_nv12(
@@ -1218,4 +1352,67 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
         "files": files,
         "note": "cleared .gnu.version and zeroed DT_INIT_ARRAYSZ on private copies; BST assets staged"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_face_rects_for_preview_overlay() {
+        let face = normalize_face_rect(100.0, 50.0, 200.0, 150.0, 800.0, 600.0).unwrap();
+        assert!((face["x"].as_f64().unwrap() - 0.125).abs() < 1e-9);
+        assert!((face["y"].as_f64().unwrap() - (50.0 / 600.0)).abs() < 1e-9);
+        assert!((face["w"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((face["h"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+
+        // Boxes that run past the frame are clipped so the overlay never maps
+        // a face outside the preview surface.
+        let clipped = normalize_face_rect(700.0, 550.0, 300.0, 300.0, 800.0, 600.0).unwrap();
+        assert_eq!(clipped["x"], json!(0.875));
+        assert_eq!(clipped["w"], json!(0.125));
+        assert_eq!(clipped["h"], json!(50.0 / 600.0));
+
+        assert!(normalize_face_rect(-300.0, 10.0, 100.0, 100.0, 800.0, 600.0).is_none());
+        assert!(normalize_face_rect(0.0, 0.0, 0.0, 10.0, 800.0, 600.0).is_none());
+    }
+
+    #[test]
+    fn detects_public_face_fixture_and_reports_no_face() {
+        let Ok(path) = std::env::var("DUXCAMERA_TEST_FACE_BGRA") else {
+            return;
+        };
+        let width: u32 = std::env::var("DUXCAMERA_TEST_FACE_WIDTH")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(512);
+        let height: u32 = std::env::var("DUXCAMERA_TEST_FACE_HEIGHT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(512);
+        let bgra = std::fs::read(&path).unwrap();
+        assert_eq!(bgra.len(), width as usize * height as usize * 4);
+
+        let first = bst_detect_faces_bgra(width, height, &bgra).unwrap();
+        let faces = first["faces"].as_array().unwrap();
+        assert!(!faces.is_empty(), "public fixture must produce at least one face box");
+        for face in faces {
+            let x = face["x"].as_f64().unwrap();
+            let y = face["y"].as_f64().unwrap();
+            let w = face["w"].as_f64().unwrap();
+            let h = face["h"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
+            assert!(w > 0.0 && h > 0.0);
+            assert!(x + w <= 1.0 + 1e-9 && y + h <= 1.0 + 1e-9);
+        }
+        // A second call reuses the persistent helper and must agree.
+        let second = bst_detect_faces_bgra(width, height, &bgra).unwrap();
+        assert_eq!(first["count"], second["count"]);
+
+        // A flat frame must report zero faces (no-face is not a pass).
+        let blank = vec![128u8; width as usize * height as usize * 4];
+        let none = bst_detect_faces_bgra(width, height, &blank).unwrap();
+        assert_eq!(none["count"], json!(0));
+        assert!(none["faces"].as_array().unwrap().is_empty());
+    }
 }

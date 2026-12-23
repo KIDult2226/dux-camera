@@ -87,10 +87,26 @@ FloatingWindow {
             window.showToast(text);
         }
         function onFocusRequested(x, y) {
-            window.focusX = x;
-            window.focusY = y;
+            const p = previewSurface.framePoint(x, y);
+            window.focusX = p.x;
+            window.focusY = p.y;
             window.focusVisible = true;
-            focusTimer.restart();
+            if (Camera.focusState === "scanning")
+                focusTimer.stop();
+            else
+                focusTimer.restart();
+        }
+        function onFocusStateChanged() {
+            if (Camera.focusState === "idle") {
+                window.focusVisible = false;
+                focusTimer.stop();
+                return;
+            }
+            window.focusVisible = true;
+            if (Camera.focusState === "scanning")
+                focusTimer.stop();
+            else
+                focusTimer.restart();
         }
     }
 
@@ -296,9 +312,9 @@ FloatingWindow {
                     return;
                 if (window.settingsOpen || window.beautyOpen || window.cameraSheetOpen)
                     return;
-                const p = eventPoint.position;
-                Camera.focusAt(Math.max(0, Math.min(1, p.x / window.width)),
-                               Math.max(0, Math.min(1, p.y / window.height)));
+                const p = previewSurface.normalizePoint(eventPoint.position.x,
+                                                        eventPoint.position.y);
+                Camera.focusAt(p.x, p.y);
             }
         }
 
@@ -316,20 +332,49 @@ FloatingWindow {
         }
     }
 
-    Rectangle {
+    Item {
         id: focusMarker
         z: 20
         visible: window.focusVisible
-        x: window.focusX * window.width - width / 2
-        y: window.focusY * window.height - height / 2
+        x: window.focusX - width / 2
+        y: window.focusY - height / 2
         width: 62
         height: 62
-        radius: 31
-        color: "transparent"
-        border.width: 2
-        border.color: Theme.primary
         opacity: 0.95
         scale: visible ? 1.0 : 1.35
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: 62
+            height: 62
+            radius: 31
+            color: "transparent"
+            border.width: 2
+            border.color: Camera.focusState === "error" || Camera.focusState === "timeout"
+                ? Theme.error : Theme.primary
+        }
+
+        Rectangle {
+            visible: String(Camera.focusStatusText) !== ""
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.bottom
+            anchors.topMargin: 8
+            width: Math.min(260, window.width - 32)
+            height: focusStatusLabel.implicitHeight + 10
+            radius: 10
+            color: Theme.withAlpha(Theme.inverseSurface, 0.88)
+
+            StyledText {
+                id: focusStatusLabel
+                anchors.centerIn: parent
+                width: Math.min(244, window.width - 48)
+                horizontalAlignment: Text.AlignHCenter
+                text: Camera.focusStatusText
+                color: Theme.inverseOnSurface
+                font.pixelSize: Style.fontSizeSmall
+                wrapMode: Text.WordWrap
+            }
+        }
 
         Behavior on opacity {
             enabled: !Style.reduceMotion
@@ -708,10 +753,19 @@ FloatingWindow {
 
             StyledText {
                 width: parent.width
-                text: "GPU Shader 实时美颜 · 皮肤蒙版 + 边缘保护，无逐帧 CPU 拷贝"
+                text: "实时皮肤蒙版美颜 · 关闭开关查看原图，或使用原图对照同时停用降噪/滤镜"
                 color: Theme.surfaceVariantText
                 font.pixelSize: Style.fontSizeSmall
                 wrapMode: Text.WordWrap
+            }
+
+            DButton {
+                width: parent.width
+                text: Camera.compareOriginal ? "原图对照：开（点按恢复美颜）" : "原图对照（关闭美颜/降噪/滤镜）"
+                iconName: "compare"
+                variant: Camera.compareOriginal ? "filled" : "outlined"
+                buttonHeight: Style.buttonHeightS
+                onClicked: Camera.compareOriginal = !Camera.compareOriginal
             }
 
             RowLayout {

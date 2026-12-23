@@ -18,6 +18,25 @@ Item {
     clip: true
     visible: Camera.framePath !== ""
 
+    // Map a tap in surface coordinates to normalized frame coordinates, and
+    // back for the focus ring, so touch ROI and overlay geometry both follow
+    // the cover/letterboxed previewFrame rather than the whole window.
+    function normalizePoint(x, y) {
+        const fx = (x - previewFrame.x) / Math.max(1, previewFrame.width);
+        const fy = (y - previewFrame.y) / Math.max(1, previewFrame.height);
+        return {
+            "x": Math.max(0.0, Math.min(1.0, fx)),
+            "y": Math.max(0.0, Math.min(1.0, fy))
+        };
+    }
+
+    function framePoint(nx, ny) {
+        return {
+            "x": previewFrame.x + Math.max(0.0, Math.min(1.0, nx)) * previewFrame.width,
+            "y": previewFrame.y + Math.max(0.0, Math.min(1.0, ny)) * previewFrame.height
+        };
+    }
+
     Item {
         id: stage
         anchors.fill: parent
@@ -46,7 +65,7 @@ Item {
             width: previewFrame.width
             height: previewFrame.height
             clip: true
-            visible: Camera.faceRects.length > 0
+            visible: Camera.streaming && Camera.faceRects.length > 0
             z: 5
 
             Repeater {
@@ -57,11 +76,12 @@ Item {
                     y: modelData.y * faceOverlay.height
                     width: modelData.w * faceOverlay.width
                     height: modelData.h * faceOverlay.height
+                    visible: width > 4 && height > 4
                     radius: 8
-                    color: "transparent"
+                    color: Theme.withAlpha(Theme.primary, 0.08)
                     border.width: 2
                     border.color: Theme.primary
-                    opacity: 0.95
+                    antialiasing: true
                 }
             }
         }

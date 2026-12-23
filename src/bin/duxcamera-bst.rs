@@ -16,6 +16,9 @@
 //!   duxcamera-bst serve-filter --lib-dir DIR --assets-dir DIR [--frame-type 0]
 //!   duxcamera-bst serve-bokeh --lib-dir DIR --assets-dir DIR
 //!       [--frame-type 1] [--face-cascade assets/face.xml] [--init-entries safe]
+//!   duxcamera-bst serve-faces --face-cascade assets/face.xml
+//!       (binary protocol on stdin/stdout: u32 w, u32 h, NV12 -> u32 count,
+//!        count * i32 x,y,w,h)
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
@@ -982,6 +985,48 @@ fn run_faces(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_serve_faces(args: &Args, mut stdout: File) -> Result<(), String> {
+    let cascade_path = args
+        .map
+        .get("face-cascade")
+        .map(PathBuf::from)
+        .ok_or("missing face-cascade")?;
+    let cascade = face_haar::Cascade::load(&cascade_path)?;
+    let mut stdin = io::stdin();
+    loop {
+        let mut header = [0u8; 8];
+        match stdin.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(format!("serve-faces header: {error}")),
+        }
+        let width = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+        let height = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        if width < 2 || height < 2 || width > 4096 || height > 4096 || width % 2 != 0 || height % 2 != 0 {
+            return Err(format!("serve-faces invalid frame {width}x{height}"));
+        }
+        let need = width * height * 3 / 2;
+        let mut frame = vec![0u8; need];
+        stdin
+            .read_exact(&mut frame)
+            .map_err(|e| format!("serve-faces frame read: {e}"))?;
+        let faces = face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+        let count = faces.len().min(8) as u32;
+        let mut response = Vec::with_capacity(4 + count as usize * 16);
+        response.extend_from_slice(&count.to_le_bytes());
+        for face in faces.iter().take(8) {
+            response.extend_from_slice(&face.x.to_le_bytes());
+            response.extend_from_slice(&face.y.to_le_bytes());
+            response.extend_from_slice(&face.w.to_le_bytes());
+            response.extend_from_slice(&face.h.to_le_bytes());
+        }
+        stdout
+            .write_all(&response)
+            .and_then(|_| stdout.flush())
+            .map_err(|e| format!("serve-faces write: {e}"))?;
+    }
+}
+
 fn run_scene(args: &Args) -> Result<(), String> {
     let lib_dir = PathBuf::from(required(args, "lib-dir")?);
     let assets_dir = PathBuf::from(required(args, "assets-dir")?);
@@ -1104,6 +1149,7 @@ fn main() {
         "filter" => run_filter(&args),
         "serve-filter" => run_serve_filter(&args, serve_proto.take().expect("serve protocol fd")),
         "serve-bokeh" => run_serve_bokeh(&args, serve_proto.take().expect("serve protocol fd")),
+        "serve-faces" => run_serve_faces(&args, serve_proto.take().expect("serve protocol fd")),
         other => Err(format!("unknown mode {other}")),
     };
     if let Err(error) = result {
