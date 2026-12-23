@@ -5,6 +5,11 @@
 use std::ffi::{c_char, c_int, CString};
 
 extern "C" {
+    fn dx_flip_jpeg_file(
+        path: *const c_char,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     fn dx_beauty_bgra(
         bgra: *mut u8,
         width: c_int,
@@ -54,6 +59,16 @@ fn c_error(err: &[c_char; 256]) -> String {
         .map(|&c| c as u8)
         .collect();
     String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+pub fn flip_jpeg_file(path: &str) -> Result<(), String> {
+    let c_path = CString::new(path).map_err(|_| "invalid JPEG path".to_string())?;
+    let mut err = [0 as c_char; 256];
+    let rc = unsafe { dx_flip_jpeg_file(c_path.as_ptr(), err.as_mut_ptr(), err.len()) };
+    if rc != 0 {
+        return Err(format!("flip_jpeg: {}", c_error(&err)));
+    }
+    Ok(())
 }
 
 pub fn jpeg_to_nv12_file(src: &str, dst: &str) -> Result<(usize, usize), String> {

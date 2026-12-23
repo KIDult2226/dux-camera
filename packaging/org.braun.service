@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.braun
+Exec=/usr/lib/dux-camera/duxcamera-broker
+User=root
+SystemdService=y900-camera-broker.service

@@ -1,0 +1,1132 @@
+//! System-wide camera broker for Y900.
+//!
+//! Hardware `braun` is the only client of the camera hardware; this broker
+//! owns one hardware session and multiplexes it to every camera client:
+//! Droidloom's Camera2 HAL and Dux Camera speak the ordinary Braun session
+//! protocol through the system-bus name `org.braun`, while native Linux /
+//! V4L2 consumers read the broker's virtual devices. Front previews and
+//! photos receive the configured system beauty profile before they reach a
+//! client; a session may override it with the broker-only Configure request.
+
+#[path = "../braun_client.rs"]
+mod braun_client;
+#[path = "../braun_proto.rs"]
+mod braun_proto;
+#[path = "../beauty.rs"]
+mod beauty;
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::Duration;
+
+use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue, Value};
+use zbus::{fdo, interface};
+
+use crate::braun_proto::{BeautyConfig, Reply, Request, Shared};
+
+const OBJECT_PATH: &str = "/org/braun";
+const INTERFACE: &str = "org.braun.Camera1";
+const SYSTEM_PATH: &str = "/org/y900/camera";
+const SYSTEM_INTERFACE: &str = "org.y900.Camera1";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SystemBeauty {
+    enabled: bool,
+    smooth: f32,
+    whiten: f32,
+    rosy: f32,
+    warmth: f32,
+    saturation: f32,
+    mode: u8,
+}
+
+impl Default for SystemBeauty {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            smooth: 0.45,
+            whiten: 0.30,
+            rosy: 0.25,
+            warmth: 0.0,
+            saturation: 1.0,
+            mode: 0,
+        }
+    }
+}
+
+impl SystemBeauty {
+    fn from_config(cfg: BeautyConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            smooth: cfg.smooth.clamp(0.0, 1.0),
+            whiten: cfg.whiten.clamp(0.0, 1.0),
+            rosy: cfg.rosy.clamp(0.0, 1.0),
+            warmth: cfg.warmth.clamp(-1.0, 1.0),
+            saturation: cfg.saturation.clamp(0.0, 2.0),
+            mode: cfg.mode,
+        }
+    }
+
+    fn to_config(self) -> BeautyConfig {
+        BeautyConfig {
+            enabled: self.enabled,
+            smooth: self.smooth,
+            whiten: self.whiten,
+            rosy: self.rosy,
+            warmth: self.warmth,
+            saturation: self.saturation,
+            mode: self.mode,
+        }
+    }
+
+    fn active(self) -> bool {
+        self.enabled
+            && (self.smooth > 0.001
+                || self.whiten > 0.001
+                || self.rosy > 0.001
+                || self.mode != 0)
+    }
+
+    fn key(self) -> (bool, u32, u32, u32, u32, u32, u8) {
+        (
+            self.enabled,
+            self.smooth.to_bits(),
+            self.whiten.to_bits(),
+            self.rosy.to_bits(),
+            self.warmth.to_bits(),
+            self.saturation.to_bits(),
+            self.mode,
+        )
+    }
+
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let number = |key: &str, default: f32| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(default)
+        };
+        Some(Self {
+            enabled: value
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            smooth: number("smooth", 45.0).clamp(0.0, 100.0) / 100.0,
+            whiten: number("whiten", 30.0).clamp(0.0, 100.0) / 100.0,
+            rosy: number("rosy", 25.0).clamp(0.0, 100.0) / 100.0,
+            warmth: number("warmth", 0.0).clamp(-1.0, 1.0),
+            saturation: number("saturation", 1.0).clamp(0.0, 2.0),
+            mode: value
+                .get("mode")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u8,
+        })
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": self.enabled,
+            "smooth": (self.smooth * 100.0).round(),
+            "whiten": (self.whiten * 100.0).round(),
+            "rosy": (self.rosy * 100.0).round(),
+            "warmth": self.warmth,
+            "saturation": self.saturation,
+            "mode": self.mode,
+        })
+    }
+
+    fn apply_bgra(self, bgra: &mut [u8], width: usize, height: usize) {
+        if !self.active() || width < 2 || height < 2 || bgra.len() < width * height * 4 {
+            return;
+        }
+        beauty::denoise_bgra(bgra, width, height);
+        let settings = beauty::BeautySettings {
+            smooth: self.smooth,
+            whiten: self.whiten,
+            rosy: self.rosy,
+            warmth: self.warmth,
+            saturation: self.saturation,
+            filter_mode: self.mode,
+            active: true,
+        };
+        settings.apply_bgra(bgra, width, height);
+    }
+
+    fn apply_jpeg(self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        if !self.active() {
+            return Ok(bytes.to_vec());
+        }
+        let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "y900-camera-broker-{}-{}.jpg",
+            std::process::id(),
+            seq
+        ));
+        let path_string = path.to_string_lossy().into_owned();
+        {
+            let mut file = File::create(&path).map_err(|e| format!("create photo temp: {e}"))?;
+            file.write_all(bytes)
+                .map_err(|e| format!("write photo temp: {e}"))?;
+        }
+        let settings = beauty::BeautySettings {
+            smooth: self.smooth,
+            whiten: self.whiten,
+            rosy: self.rosy,
+            warmth: self.warmth,
+            saturation: self.saturation,
+            filter_mode: self.mode,
+            active: true,
+        };
+        let result = settings.apply_jpeg_file(&path_string);
+        let out = if result.is_ok() {
+            let mut data = Vec::new();
+            let read = File::open(&path).and_then(|mut f| f.read_to_end(&mut data));
+            read.map(|_| data).map_err(|e| format!("read photo temp: {e}"))
+        } else {
+            Err(result.unwrap_err())
+        };
+        let _ = std::fs::remove_file(&path);
+        out
+    }
+}
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+struct Hardware {
+    fd: OwnedFd,
+    send_lock: Mutex<()>,
+}
+
+impl Hardware {
+    fn connect(bus_name: &str) -> Result<Self, String> {
+        let fd = braun_client::connect_fd(bus_name)?;
+        Ok(Self {
+            fd,
+            send_lock: Mutex::new(()),
+        })
+    }
+
+    fn send(&self, request: &Request, fds: &[RawFd]) -> Result<(), String> {
+        let _guard = self.send_lock.lock().unwrap_or_else(|p| p.into_inner());
+        braun_proto::send(self.fd.as_raw_fd(), &request.encode(), fds)
+            .map_err(|e| format!("hardware braun send: {e}"))
+    }
+}
+
+struct Stream {
+    id: String,
+    width: u32,
+    height: u32,
+    lens: bool,
+    slots: u32,
+    slot_bytes: u32,
+    front: bool,
+    shared: Shared,
+}
+
+struct PhotoJob {
+    client: Weak<Client>,
+    client_shot: u32,
+    client_fd: OwnedFd,
+    hw_fd: OwnedFd,
+    front: bool,
+}
+
+struct BrokerState {
+    cameras: Vec<braun_client::CameraInfo>,
+    stream: Option<Stream>,
+    pending_open: Option<String>,
+    pending_error: Option<String>,
+    clients: Vec<Arc<Client>>,
+    photos: HashMap<u32, PhotoJob>,
+    focus_client: Option<u64>,
+}
+
+struct ClientSlots {
+    shared: Shared,
+    slots: u32,
+    slot_bytes: usize,
+    busy: Vec<bool>,
+}
+
+struct ClientInner {
+    camera: Option<String>,
+    slots: Option<ClientSlots>,
+    beauty: Option<BeautyConfig>,
+}
+
+struct Client {
+    id: u64,
+    fd: OwnedFd,
+    write_lock: Mutex<()>,
+    inner: Mutex<ClientInner>,
+}
+
+impl Client {
+    fn send(&self, reply: &Reply, fds: &[RawFd]) -> bool {
+        let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        braun_proto::send(self.fd.as_raw_fd(), &reply.encode(), fds).is_ok()
+    }
+}
+
+struct Broker {
+    hw_name: String,
+    hw: Hardware,
+    state: Mutex<BrokerState>,
+    cv: Condvar,
+    config: Mutex<SystemBeauty>,
+    config_path: PathBuf,
+    next_client: AtomicU64,
+    next_shot: AtomicU32,
+}
+
+fn memfd(name: &str, length: usize) -> Result<OwnedFd, String> {
+    let c_name = CString::new(name).map_err(|_| "invalid memfd name".to_string())?;
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c_name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "memfd_create({name}): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let fd = fd as i32;
+    if unsafe { libc::ftruncate(fd, length as libc::off_t) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("ftruncate({name}): {err}"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn beauty_from_override(override_cfg: Option<BeautyConfig>, global: SystemBeauty) -> SystemBeauty {
+    match override_cfg {
+        Some(cfg) => SystemBeauty::from_config(cfg),
+        None => global,
+    }
+}
+
+impl Broker {
+    fn new() -> Result<Arc<Self>, String> {
+        let hw_name = std::env::var("Y900_BROKER_HW_BUS").unwrap_or_else(|_| "org.braun.hw".into());
+        let hw = Hardware::connect(&hw_name)?;
+        let config_path = std::env::var("Y900_CAMERA_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/var/lib/y900-camera/config.json"));
+        let config = std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| SystemBeauty::from_json(&value))
+            .unwrap_or_default();
+        let cameras = braun_client::cameras_from(&hw_name).unwrap_or_default();
+        let broker = Arc::new(Self {
+            hw_name,
+            hw,
+            state: Mutex::new(BrokerState {
+                cameras,
+                stream: None,
+                pending_open: None,
+                pending_error: None,
+                clients: Vec::new(),
+                photos: HashMap::new(),
+                focus_client: None,
+            }),
+            cv: Condvar::new(),
+            config: Mutex::new(config),
+            config_path,
+            next_client: AtomicU64::new(1),
+            next_shot: AtomicU32::new(1),
+        });
+        let reader = broker.clone();
+        thread::Builder::new()
+            .name("broker-hw-reader".into())
+            .spawn(move || reader.hardware_reader())
+            .map_err(|e| format!("spawn hardware reader: {e}"))?;
+        Ok(broker)
+    }
+
+    fn next_client_id(&self) -> u64 {
+        self.next_client.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_shot_id(&self) -> u32 {
+        self.next_shot.fetch_add(1, Ordering::Relaxed).max(1)
+    }
+
+    fn config_json(&self) -> String {
+        self.config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .to_json()
+            .to_string()
+    }
+
+    fn set_beauty_json(&self, text: &str) -> Result<String, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("invalid beauty JSON: {e}"))?;
+        let config = SystemBeauty::from_json(&value).ok_or("beauty JSON must be an object")?;
+        *self.config.lock().unwrap_or_else(|p| p.into_inner()) = config;
+        self.save_config();
+        Ok(config.to_json().to_string())
+    }
+
+    fn save_config(&self) {
+        if let Some(parent) = self.config_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = self
+            .config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .to_json()
+            .to_string();
+        let tmp = self.config_path.with_extension("json.tmp");
+        if let Ok(mut file) = File::create(&tmp) {
+            let _ = file.write_all(json.as_bytes());
+            let _ = file.write_all(b"\n");
+            let _ = std::fs::rename(&tmp, &self.config_path);
+        }
+    }
+
+    fn hardware_reader(self: Arc<Self>) {
+        loop {
+            let (bytes, fds) = match braun_proto::recv(self.hw.fd.as_raw_fd(), true) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("y900-camera-broker: hardware session closed: {error}");
+                    self.fail_all("hardware braun disappeared");
+                    return;
+                }
+            };
+            let Some(reply) = Reply::decode(&bytes) else {
+                continue;
+            };
+            match reply {
+                Reply::Opened {
+                    width,
+                    height,
+                    lens,
+                    slots,
+                    slot_bytes,
+                } => self.on_opened(width, height, lens, slots, slot_bytes, fds),
+                Reply::Frame {
+                    slot,
+                    width,
+                    height,
+                    sequence,
+                } => self.on_frame(slot, width, height, sequence),
+                Reply::Captured(shot) => self.on_captured(shot),
+                Reply::Saved(shot) => self.on_saved(shot),
+                Reply::Failed(shot, error) => self.on_failed(shot, &error),
+                Reply::Focused { x, y, position } => self.on_focused(x, y, position),
+            }
+        }
+    }
+
+    fn front_for(&self, id: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(camera) = guard.cameras.iter().find(|c| c.id == id) {
+            return camera.facing == "front";
+        }
+        drop(guard);
+        id.contains("sc820acs")
+            || id.contains("front")
+            || braun_client::cameras_from(&self.hw_name)
+                .ok()
+                .and_then(|mut list| list.drain(..).find(|c| c.id == id))
+                .is_some_and(|camera| camera.facing == "front")
+    }
+
+    fn on_opened(
+        &self,
+        width: u32,
+        height: u32,
+        lens: bool,
+        slots: u32,
+        slot_bytes: u32,
+        fds: Vec<OwnedFd>,
+    ) {
+        let Some(fd) = fds.into_iter().next() else {
+            self.fail_pending("hardware Opened had no frame memfd");
+            return;
+        };
+        let length = slots as usize * slot_bytes as usize;
+        let shared = match Shared::open(fd, length) {
+            Ok(shared) => shared,
+            Err(error) => {
+                self.fail_pending(&format!("map hardware frames: {error}"));
+                return;
+            }
+        };
+        let (id, old_clients) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let id = guard
+                .pending_open
+                .take()
+                .unwrap_or_else(|| "unknown".into());
+            let old = std::mem::take(&mut guard.clients);
+            guard.pending_error = None;
+            let front = guard
+                .cameras
+                .iter()
+                .find(|camera| camera.id == id)
+                .map(|camera| camera.facing == "front")
+                .unwrap_or_else(|| id.contains("sc820acs"));
+            guard.stream = Some(Stream {
+                id: id.clone(),
+                width,
+                height,
+                lens,
+                slots,
+                slot_bytes,
+                front,
+                shared,
+            });
+            self.cv.notify_all();
+            (id, old)
+        };
+        for client in old_clients {
+            {
+                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.camera = None;
+                inner.slots = None;
+            }
+            client.send(&Reply::Failed(0, "camera switched by another client".into()), &[]);
+        }
+        eprintln!(
+            "y900-camera-broker: opened {id} {width}x{height} lens={lens} front={}",
+            self.front_for(&id)
+        );
+    }
+
+    fn fail_pending(&self, message: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_open = None;
+        guard.pending_error = Some(message.to_string());
+        self.cv.notify_all();
+    }
+
+    fn fail_all(&self, message: &str) {
+        let clients = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_open = None;
+            guard.pending_error = None;
+            guard.stream = None;
+            self.cv.notify_all();
+            std::mem::take(&mut guard.clients)
+        };
+        for client in clients {
+            {
+                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                inner.camera = None;
+                inner.slots = None;
+            }
+            client.send(&Reply::Failed(0, message.to_string()), &[]);
+        }
+    }
+
+    fn request_open(&self, client: &Arc<Client>, id: &str) -> Result<(u32, u32, bool, u32, u32), String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(stream) = guard.stream.as_ref() {
+                if stream.id == id {
+                    let info = (
+                        stream.width,
+                        stream.height,
+                        stream.lens,
+                        stream.slots,
+                        stream.slot_bytes,
+                    );
+                    drop(guard);
+                    self.install_slots(client, id, info.3, info.4)?;
+                    return Ok(info);
+                }
+            }
+            if let Some(error) = guard.pending_error.take() {
+                return Err(error);
+            }
+            if let Some(pending) = guard.pending_open.clone() {
+                if pending == id {
+                    let remaining = deadline
+                        .saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err("timed out opening camera".into());
+                    }
+                    let (next, wait) = self
+                        .cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard = next;
+                    if wait.timed_out() {
+                        return Err("timed out opening camera".into());
+                    }
+                    continue;
+                }
+                // Another camera open is in flight: wait for it to settle,
+                // then switch if needed.
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("camera busy switching".into());
+                }
+                let (next, wait) = self
+                    .cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = next;
+                if wait.timed_out() {
+                    return Err("camera busy switching".into());
+                }
+                continue;
+            }
+            guard.pending_open = Some(id.to_string());
+            guard.pending_error = None;
+            drop(guard);
+            if let Err(error) = self.hw.send(&Request::Open(id.to_string()), &[]) {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.pending_open = None;
+                guard.pending_error = Some(error.clone());
+                self.cv.notify_all();
+                return Err(error);
+            }
+            guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn attach_client(&self, client: &Arc<Client>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(stream) = guard.stream.as_ref() else {
+            return;
+        };
+        let camera = {
+            let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.camera.clone()
+        };
+        if camera.as_deref() == Some(stream.id.as_str())
+            && !guard.clients.iter().any(|c| c.id == client.id)
+        {
+            guard.clients.push(client.clone());
+        }
+    }
+
+    fn install_slots(
+        &self,
+        client: &Arc<Client>,
+        id: &str,
+        slots: u32,
+        slot_bytes: u32,
+    ) -> Result<(), String> {
+        let length = slots as usize * slot_bytes as usize;
+        let fd = memfd("y900-camera-slots", length)?;
+        let shared = Shared::open(fd, length).map_err(|e| format!("map client slots: {e}"))?;
+        let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.camera = Some(id.to_string());
+        inner.slots = Some(ClientSlots {
+            shared,
+            slots,
+            slot_bytes: slot_bytes as usize,
+            busy: vec![false; slots as usize],
+        });
+        Ok(())
+    }
+
+    fn cleanup_client(&self, client: &Arc<Client>) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.clients.retain(|c| c.id != client.id);
+        }
+        let camera = {
+            let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.camera.take()
+        };
+        let Some(camera) = camera else {
+            return;
+        };
+        let close = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let same_stream = guard
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.id == camera);
+            if guard.clients.is_empty() && same_stream && guard.pending_open.is_none() {
+                guard.stream = None;
+                true
+            } else {
+                false
+            }
+        };
+        if close {
+            let _ = self.hw.send(&Request::Close, &[]);
+        }
+    }
+
+    fn on_frame(&self, slot: u32, width: u32, height: u32, sequence: u64) {
+        let (raw, front, stream_id) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(stream) = guard.stream.as_ref() else {
+                drop(guard);
+                let _ = self.hw.send(&Request::Release(slot), &[]);
+                return;
+            };
+            let length = width as usize * height as usize * 4;
+            if slot >= stream.slots || length > stream.slot_bytes as usize {
+                drop(guard);
+                let _ = self.hw.send(&Request::Release(slot), &[]);
+                return;
+            }
+            let offset = slot as usize * stream.slot_bytes as usize;
+            let Some(bytes) = stream.shared.read(offset, length) else {
+                drop(guard);
+                let _ = self.hw.send(&Request::Release(slot), &[]);
+                return;
+            };
+            (bytes.to_vec(), stream.front, stream.id.clone())
+        };
+        let _ = self.hw.send(&Request::Release(slot), &[]);
+        let clients: Vec<Arc<Client>> = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .clients
+                .iter()
+                .filter(|client| {
+                    let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.camera.as_deref() == Some(stream_id.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        if clients.is_empty() {
+            return;
+        }
+        let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
+        let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
+            HashMap::new();
+        let raw = Arc::new(raw);
+        for client in clients {
+            let profile = {
+                let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if front {
+                    beauty_from_override(inner.beauty, global)
+                } else {
+                    SystemBeauty {
+                        enabled: false,
+                        ..SystemBeauty::default()
+                    }
+                }
+            };
+            let key = profile.key();
+            let processed = if let Some(existing) = variants.get(&key) {
+                existing.clone()
+            } else {
+                let bytes = if profile.active() {
+                    let mut copy = (*raw).clone();
+                    profile.apply_bgra(&mut copy, width as usize, height as usize);
+                    Arc::new(copy)
+                } else {
+                    raw.clone()
+                };
+                variants.insert(key, bytes.clone());
+                bytes
+            };
+            let frame_reply = {
+                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(slots) = inner.slots.as_mut() else {
+                    continue;
+                };
+                let Some(slot_index) = slots.busy.iter().position(|busy| !busy) else {
+                    continue;
+                };
+                slots.busy[slot_index] = true;
+                let offset = slot_index * slots.slot_bytes;
+                if !slots.shared.write(offset, processed.as_slice()) {
+                    continue;
+                }
+                Reply::Frame {
+                    slot: slot_index as u32,
+                    width,
+                    height,
+                    sequence,
+                }
+            };
+            let _ = client.send(&frame_reply, &[]);
+        }
+    }
+
+    fn on_captured(&self, shot: u32) {
+        let client = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .photos
+                .get(&shot)
+                .and_then(|job| job.client.upgrade())
+                .map(|client| (client, guard.photos.get(&shot).map(|j| j.client_shot).unwrap_or(shot)))
+        };
+        if let Some((client, client_shot)) = client {
+            client.send(&Reply::Captured(client_shot), &[]);
+        }
+    }
+
+    fn on_saved(&self, shot: u32) {
+        let job = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.photos.remove(&shot)
+        };
+        let Some(job) = job else {
+            return;
+        };
+        let Some(client) = job.client.upgrade() else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        {
+            let file = File::from(job.hw_fd);
+            let mut file = file;
+            if let Err(error) = file.seek(SeekFrom::Start(0)) {
+                client.send(&Reply::Failed(job.client_shot, format!("seek photo: {error}")), &[]);
+                return;
+            }
+            if let Err(error) = file.read_to_end(&mut bytes) {
+                client.send(&Reply::Failed(job.client_shot, format!("read photo: {error}")), &[]);
+                return;
+            }
+        }
+        let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
+        let profile = if job.front {
+            let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+            beauty_from_override(inner.beauty, global)
+        } else {
+            SystemBeauty {
+                enabled: false,
+                ..SystemBeauty::default()
+            }
+        };
+        let output = match profile.apply_jpeg(&bytes) {
+            Ok(output) => output,
+            Err(error) => {
+                client.send(&Reply::Failed(job.client_shot, error), &[]);
+                return;
+            }
+        };
+        if let Err(error) = write_fd(job.client_fd.as_raw_fd(), &output) {
+            client.send(&Reply::Failed(job.client_shot, error), &[]);
+            return;
+        }
+        client.send(&Reply::Saved(job.client_shot), &[]);
+    }
+
+    fn on_failed(&self, shot: u32, error: &str) {
+        if shot == 0 {
+            let pending = {
+                let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.pending_open.is_some()
+            };
+            if pending {
+                self.fail_pending(error);
+            } else {
+                self.fail_all(error);
+            }
+            return;
+        }
+        let job = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.photos.remove(&shot)
+        };
+        if let Some(job) = job {
+            if let Some(client) = job.client.upgrade() {
+                client.send(&Reply::Failed(job.client_shot, error.to_string()), &[]);
+            }
+        }
+    }
+
+    fn on_focused(&self, x: f32, y: f32, position: u32) {
+        let client = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let target = guard.focus_client.take();
+            target.and_then(|id| guard.clients.iter().find(|c| c.id == id).cloned())
+        };
+        if let Some(client) = client {
+            client.send(&Reply::Focused { x, y, position }, &[]);
+        }
+    }
+
+    fn handle_client(self: Arc<Self>, client: Arc<Client>) {
+        loop {
+            let (bytes, fds) = match braun_proto::recv(client.fd.as_raw_fd(), true) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let Some(request) = Request::decode(&bytes) else {
+                continue;
+            };
+            match request {
+                Request::Open(id) => match self.request_open(&client, &id) {
+                    Ok((width, height, lens, slots, slot_bytes)) => {
+                        let reply = Reply::Opened {
+                            width,
+                            height,
+                            lens,
+                            slots,
+                            slot_bytes,
+                        };
+                        let fd = {
+                            let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                            inner.slots.as_ref().map(|slots| slots.shared.raw_fd())
+                        };
+                        let sent = match fd {
+                            Some(fd) => client.send(&reply, &[fd]),
+                            None => client.send(&reply, &[]),
+                        };
+                        if !sent {
+                            break;
+                        }
+                        self.attach_client(&client);
+                    }
+                    Err(error) => {
+                        client.send(&Reply::Failed(0, error), &[]);
+                    }
+                },
+                Request::Close => {
+                    self.cleanup_client(&client);
+                }
+                Request::Focus(x, y) => {
+                    {
+                        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.focus_client = Some(client.id);
+                    }
+                    let _ = self.hw.send(&Request::Focus(x, y), &[]);
+                }
+                Request::Zoom(zoom) => {
+                    let _ = self.hw.send(&Request::Zoom(zoom), &[]);
+                }
+                Request::Shoot(shot, size) => {
+                    let Some(client_fd) = fds.into_iter().next() else {
+                        client.send(&Reply::Failed(shot, "Shoot carried no JPEG fd".into()), &[]);
+                        continue;
+                    };
+                    let hw_shot = self.next_shot_id();
+                    let length = 32 * 1024 * 1024usize;
+                    let hw_fd = match memfd("y900-photo", length) {
+                        Ok(fd) => fd,
+                        Err(error) => {
+                            client.send(&Reply::Failed(shot, error), &[]);
+                            continue;
+                        }
+                    };
+                    let request = Request::Shoot(hw_shot, size);
+                    if let Err(error) = self.hw.send(&request, &[hw_fd.as_raw_fd()]) {
+                        client.send(&Reply::Failed(shot, error), &[]);
+                        continue;
+                    }
+                    let front = {
+                        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard
+                            .stream
+                            .as_ref()
+                            .map(|stream| stream.front)
+                            .unwrap_or(false)
+                    };
+                    let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.photos.insert(
+                        hw_shot,
+                        PhotoJob {
+                            client: Arc::downgrade(&client),
+                            client_shot: shot,
+                            client_fd,
+                            hw_fd,
+                            front,
+                        },
+                    );
+                }
+                Request::Release(slot) => {
+                    let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(slots) = inner.slots.as_mut() {
+                        if let Some(busy) = slots.busy.get_mut(slot as usize) {
+                            *busy = false;
+                        }
+                    }
+                }
+                Request::Controls(controls) => {
+                    let _ = self.hw.send(&Request::Controls(controls), &[]);
+                }
+                Request::Configure(beauty) => {
+                    let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.beauty = Some(beauty);
+                }
+            }
+        }
+        self.cleanup_client(&client);
+    }
+}
+
+fn write_fd(fd: RawFd, data: &[u8]) -> Result<(), String> {
+    if unsafe { libc::ftruncate(fd, data.len() as libc::off_t) } != 0 {
+        return Err(format!(
+            "truncate photo fd: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(format!("seek photo fd: {}", std::io::Error::last_os_error()));
+    }
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[written..].as_ptr().cast::<libc::c_void>(),
+                data.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("write photo fd: {err}"));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
+fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
+    value
+        .into()
+        .try_to_owned()
+        .expect("no descriptors in camera description")
+}
+
+struct BraunService {
+    broker: Arc<Broker>,
+}
+
+#[interface(name = "org.braun.Camera1")]
+impl BraunService {
+    async fn connect(&self) -> fdo::Result<ZOwnedFd> {
+        let (server, client) =
+            braun_proto::pair().map_err(|error| fdo::Error::Failed(error.to_string()))?;
+        let broker = self.broker.clone();
+        thread::Builder::new()
+            .name("broker-client".into())
+            .spawn(move || {
+                let id = broker.next_client_id();
+                let client = Arc::new(Client {
+                    id,
+                    fd: client,
+                    write_lock: Mutex::new(()),
+                    inner: Mutex::new(ClientInner {
+                        camera: None,
+                        slots: None,
+                        beauty: None,
+                    }),
+                });
+                broker.handle_client(client);
+            })
+            .map_err(|error| fdo::Error::Failed(error.to_string()))?;
+        Ok(server.into())
+    }
+
+    #[zbus(property)]
+    fn cameras(&self) -> Vec<HashMap<String, OwnedValue>> {
+        let cameras = braun_client::cameras_from(&self.broker.hw_name).unwrap_or_default();
+        cameras
+            .into_iter()
+            .map(|camera| {
+                let mut description = HashMap::from([
+                    ("id".to_string(), owned(camera.id)),
+                    ("name".to_string(), owned(camera.name)),
+                    ("facing".to_string(), owned(camera.facing)),
+                    ("role".to_string(), owned(camera.role)),
+                    ("width".to_string(), owned(camera.width)),
+                    ("height".to_string(), owned(camera.height)),
+                    ("lens".to_string(), owned(camera.lens)),
+                    ("tuned".to_string(), owned(camera.tuned)),
+                ]);
+                if let Some(zoom) = camera.zoom {
+                    description.insert("zoom".to_string(), owned(f64::from(zoom)));
+                }
+                description
+            })
+            .collect()
+    }
+}
+
+struct SystemService {
+    broker: Arc<Broker>,
+}
+
+#[interface(name = "org.y900.Camera1")]
+impl SystemService {
+    fn set_beauty(&self, config: String) -> fdo::Result<String> {
+        self.broker
+            .set_beauty_json(&config)
+            .map_err(|error| fdo::Error::Failed(error))
+    }
+
+    fn get_beauty(&self) -> String {
+        self.broker.config_json()
+    }
+
+    fn status(&self) -> String {
+        let guard = self.broker.state.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::json!({
+            "hardware_bus": self.broker.hw_name,
+            "stream": guard.stream.as_ref().map(|stream| serde_json::json!({
+                "id": stream.id,
+                "width": stream.width,
+                "height": stream.height,
+                "front": stream.front,
+            })),
+            "clients": guard.clients.len(),
+            "beauty": self.broker.config.lock().unwrap_or_else(|p| p.into_inner()).to_json(),
+        })
+        .to_string()
+    }
+}
+
+fn main() {
+    let bus_name =
+        std::env::var("Y900_BROKER_BUS_NAME").unwrap_or_else(|_| "org.braun".to_string());
+    let broker = match Broker::new() {
+        Ok(broker) => broker,
+        Err(error) => {
+            eprintln!("y900-camera-broker: {error}");
+            std::process::exit(1);
+        }
+    };
+    let braun_service = BraunService {
+        broker: broker.clone(),
+    };
+    let system_service = SystemService {
+        broker: broker.clone(),
+    };
+    let _connection = match zbus::blocking::connection::Builder::system()
+        .and_then(|builder| builder.serve_at(OBJECT_PATH, braun_service))
+        .and_then(|builder| builder.serve_at(SYSTEM_PATH, system_service))
+        .and_then(|builder| builder.name(bus_name.clone()))
+        .and_then(|builder| builder.build())
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            eprintln!("y900-camera-broker: D-Bus: {error}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("y900-camera-broker: serving {bus_name} (hardware {})", broker.hw_name);
+    loop {
+        thread::park_timeout(Duration::from_secs(3600));
+    }
+}

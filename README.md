@@ -15,6 +15,7 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 - **实时人像虚化**：预览/录像由 `serve-bokeh` 常驻 worker 用原厂 `face.xml` Haar 人脸框驱动快速分离式背景虚化（人脸框后台线程刷新，约 10–13 ms/帧），避免原厂 `BSTAI_still` CPU 模型 125–250 ms/帧阻塞 30 fps 预览与 Iris 录像；拍照仍由 `duxcamera-bst bokeh` 调用原厂 `BstSingleBokeh`（`BSTAI_still`）完整处理。
 - **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览相同的皮肤蒙版/柔化/美白/红润/滤镜公式处理（`native/beauty.c`，-O3 -ffast-math）；录像使用 live 管线的同一处理后帧，不再重复烘焙。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
+- **前置镜像（与 Droidloom/原生一致）**：Droidloom Camera2 HAL 把 Braun 已镜像的前置预览水平翻转回 sensor 正向再交给 Android，Android 相机 app 在预览显示层自行镜像；本机 `braun` 的前置预览与 JPEG 本身均为镜像（上游 phonewave 已改为只镜像预览、不镜像照片）。Dux 直接消费 Braun 原生帧，因此默认 `mirrorFront=true` 保持 Braun 原生镜像，预览、录像、照片、美颜、虚化、原厂滤镜与对焦坐标系一致；设置面板「前置镜像」关闭时，后端在帧环/录像、拍照 JPEG（turbojpeg）统一水平翻转，并把 Braun `Focus(x,y)` 的 x 映射为 `1-x`。`camera.open`/`camera.mirror` 携带 `mirror_front`，`camera.opened` 返回 `facing`。
 
 ## 重要边界（当前迭代）
 

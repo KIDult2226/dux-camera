@@ -50,6 +50,11 @@ struct ActiveCamera {
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
     lens: Arc<AtomicBool>,
+    /// Braun renders front previews mirrored; keep that native camera
+    /// convention by default. Disabling `mirrorFront` flips front frames,
+    /// photos and focus coordinates to canonical sensor orientation.
+    front: bool,
+    mirror_front: Arc<AtomicBool>,
 }
 
 struct ShotJob {
@@ -58,6 +63,7 @@ struct ShotJob {
     bokeh: bool,
     stock_filter: Option<u32>,
     filter_strength: u32,
+    flip_horizontal: bool,
 }
 
 struct OpenedInfo {
@@ -65,6 +71,7 @@ struct OpenedInfo {
     width: u32,
     height: u32,
     lens: bool,
+    facing: String,
     ring: String,
 }
 
@@ -168,12 +175,18 @@ impl Backend {
             }
             "camera.open" => {
                 let id = param_str(params, "id").ok_or_else(|| "missing camera id".to_string())?;
-                let info = self.open_camera(&id)?;
+                let mirror_front = params
+                    .get("mirror_front")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let info = self.open_camera(&id, mirror_front)?;
                 Ok(json!({
                     "id": info.id,
                     "sensor_width": info.width,
                     "sensor_height": info.height,
                     "lens": info.lens,
+                    "facing": info.facing,
+                    "mirrored": info.facing == "front",
                     "frame_ring": info.ring,
                 }))
             }
@@ -185,18 +198,43 @@ impl Backend {
                 let x = param_f32(params, "x").ok_or_else(|| "missing x".to_string())?;
                 let y = param_f32(params, "y").ok_or_else(|| "missing y".to_string())?;
                 let (x, y) = normalize_focus_roi(x, y);
-                let lens = {
+                let (lens, front, mirror_front) = {
                     let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
                     let Some(active) = guard.as_ref() else {
                         return Err("no camera is open".into());
                     };
-                    active.lens.load(Ordering::Relaxed)
+                    (
+                        active.lens.load(Ordering::Relaxed),
+                        active.front,
+                        active.mirror_front.load(Ordering::Relaxed),
+                    )
                 };
                 if !lens {
                     return Ok(focus_result(false, x, y));
                 }
-                self.send_request(&Request::Focus(x, y), &[])?;
+                // Braun Focus is in its rendered preview coordinates. When
+                // mirrorFront=false the UI frame is horizontally flipped.
+                let braun_x = if front && !mirror_front { 1.0 - x } else { x };
+                self.send_request(&Request::Focus(braun_x, y), &[])?;
                 Ok(focus_result(true, x, y))
+            }
+            "camera.mirror" => {
+                let mirror_front = params
+                    .get("mirror_front")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(active) = guard.as_ref() else {
+                    return Err("no camera is open".into());
+                };
+                active
+                    .mirror_front
+                    .store(mirror_front, Ordering::Relaxed);
+                Ok(json!({
+                    "ok": true,
+                    "mirror_front": mirror_front,
+                    "front": active.front,
+                }))
             }
             "camera.zoom" => {
                 let zoom = param_f32(params, "zoom").unwrap_or(1.0).max(1.0);
@@ -318,8 +356,14 @@ impl Backend {
         }
     }
 
-    fn open_camera(&self, id: &str) -> Result<OpenedInfo, String> {
+    fn open_camera(&self, id: &str, mirror_front: bool) -> Result<OpenedInfo, String> {
         self.close_camera()?;
+        let facing = braun_client::cameras()
+            .ok()
+            .and_then(|list| list.into_iter().find(|camera| camera.id == id))
+            .map(|camera| camera.facing)
+            .unwrap_or_default();
+        let front = facing == "front";
         let session = braun_client::open_camera(id)?;
         let dup_fd = unsafe { libc::dup(session.raw_fd()) };
         if dup_fd < 0 {
@@ -335,6 +379,7 @@ impl Backend {
         let shot_jobs = Arc::new(Mutex::new(HashMap::new()));
         let recorder = Arc::new(Mutex::new(None::<Recorder>));
         let lens_state = Arc::new(AtomicBool::new(false));
+        let mirror_state = Arc::new(AtomicBool::new(mirror_front));
         let subscribers = self.subscribers.clone();
         let ring = self.ring.clone();
         let (opened_tx, opened_rx) = mpsc::channel::<Result<OpenedInfo, String>>();
@@ -346,6 +391,7 @@ impl Backend {
         let shots_thread = shot_jobs.clone();
         let recorder_thread = recorder.clone();
         let lens_thread = lens_state.clone();
+        let mirror_thread = mirror_state.clone();
         let stop_thread = stop.clone();
         let join = thread::Builder::new()
             .name(format!("braun-{id}"))
@@ -361,6 +407,8 @@ impl Backend {
                     shots_thread,
                     recorder_thread,
                     lens_thread,
+                    facing.clone(),
+                    mirror_thread,
                     opened_tx,
                 );
                 let _ = result;
@@ -376,6 +424,8 @@ impl Backend {
             shot_jobs,
             recorder,
             lens: lens_state,
+            front,
+            mirror_front: mirror_state,
         };
         *self.camera.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
         match opened_rx.recv_timeout(Duration::from_secs(8)) {
@@ -490,11 +540,13 @@ impl Backend {
                     bokeh,
                     stock_filter,
                     filter_strength,
+                    flip_horizontal: active.front
+                        && !active.mirror_front.load(Ordering::Relaxed),
                 },
             );
         braun_proto::send(
             active.send_socket.as_raw_fd(),
-            &Request::Shoot(shot).encode(),
+            &Request::Shoot(shot, None).encode(),
             &[file.as_raw_fd()],
         )
         .map_err(|e| format!("send Shoot: {e}"))?;
@@ -717,8 +769,11 @@ fn camera_thread(
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
     lens: Arc<AtomicBool>,
+    facing: String,
+    mirror_front: Arc<AtomicBool>,
     opened_tx: mpsc::Sender<Result<OpenedInfo, String>>,
 ) {
+    let front = facing == "front";
     let mut opened = false;
     let mut result_sent = false;
     let mut live_stock = LiveStockProcessor::new();
@@ -747,6 +802,7 @@ fn camera_thread(
                                 width,
                                 height,
                                 lens: lens_available,
+                                facing: facing.clone(),
                                 ring: ring.path().to_string(),
                             };
                             let _ = opened_tx.send(Ok(info));
@@ -758,6 +814,8 @@ fn camera_thread(
                                     "width": width,
                                     "height": height,
                                     "lens": lens_available,
+                                    "facing": facing,
+                                    "mirror_front": mirror_front.load(Ordering::Relaxed),
                                     "frame_ring": ring.path(),
                                 }),
                             );
@@ -781,6 +839,8 @@ fn camera_thread(
                     &mut live_stock,
                     &shot_jobs,
                     &recorder,
+                    front,
+                    &mirror_front,
                 ) {
                     break;
                 }
@@ -819,6 +879,8 @@ fn handle_reply(
     live_stock: &mut LiveStockProcessor,
     shot_jobs: &Mutex<HashMap<u32, ShotJob>>,
     recorder: &Mutex<Option<Recorder>>,
+    front: bool,
+    mirror_front: &AtomicBool,
 ) -> bool {
     match reply {
         Reply::Opened { .. } => true,
@@ -840,19 +902,30 @@ fn handle_reply(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .is_some();
-            let (publish, record_copy) = if effects_snapshot.active() {
+            let unmirror = front && !mirror_front.load(Ordering::Relaxed);
+            let (publish, record_copy) = if effects_snapshot.active() || unmirror {
                 let mut processed = frame.to_vec();
-                // Release the Braun slot before the (potentially ~100 ms)
-                // stock bokeh pass so the next preview frame can arrive.
-                let _ = session.send(&Request::Release(slot), &[]);
-                let _ = live_stock.apply_bgra(
-                    width as usize,
-                    height as usize,
-                    &mut processed,
-                    &effects_snapshot,
-                );
-                let publish = ring.publish(width, height, &processed);
-                (publish, recording.then_some(processed))
+                if unmirror {
+                    flip_bgra_horizontal(&mut processed, width as usize, height as usize);
+                }
+                if effects_snapshot.active() {
+                    // Release the Braun slot before the (potentially ~100 ms)
+                    // stock bokeh pass so the next preview frame can arrive.
+                    let _ = session.send(&Request::Release(slot), &[]);
+                    let _ = live_stock.apply_bgra(
+                        width as usize,
+                        height as usize,
+                        &mut processed,
+                        &effects_snapshot,
+                    );
+                    let publish = ring.publish(width, height, &processed);
+                    (publish, recording.then_some(processed))
+                } else {
+                    let publish = ring.publish(width, height, &processed);
+                    let record_copy = recording.then_some(processed);
+                    let _ = session.send(&Request::Release(slot), &[]);
+                    (publish, record_copy)
+                }
             } else {
                 let publish = ring.publish(width, height, frame);
                 let record_copy = recording.then(|| frame.to_vec());
@@ -931,6 +1004,7 @@ fn handle_reply(
                 bokeh,
                 stock_filter,
                 filter_strength,
+                flip_horizontal,
             } = job;
             let path_string = path.to_string_lossy().into_owned();
             let beauty_baked = beauty.is_some();
@@ -938,6 +1012,16 @@ fn handle_reply(
             let join = thread::Builder::new()
                 .name("duxcamera-photo-beauty".into())
                 .spawn(move || {
+                    if flip_horizontal {
+                        if let Err(error) = crate::beauty::flip_jpeg_file(&path_string) {
+                            emit_to(
+                                &subs,
+                                "photo.failed",
+                                json!({"shot": shot, "error": error}),
+                            );
+                            return;
+                        }
+                    }
                     if let Some(settings) = beauty.as_ref() {
                         if let Err(error) = settings.apply_jpeg_file(&path_string) {
                             emit_to(
@@ -1022,6 +1106,23 @@ fn notify_gallery(path: PathBuf) {
             let _ = child.wait();
         }
     });
+}
+
+fn flip_bgra_horizontal(buf: &mut [u8], width: usize, height: usize) {
+    if width < 2 || height == 0 || buf.len() < width * height * 4 {
+        return;
+    }
+    let stride = width * 4;
+    for y in 0..height {
+        let row = &mut buf[y * stride..(y + 1) * stride];
+        for x in 0..width / 2 {
+            let left = x * 4;
+            let right = (width - 1 - x) * 4;
+            for c in 0..4 {
+                row.swap(left + c, right + c);
+            }
+        }
+    }
 }
 
 fn emit_to(subscribers: &Subscribers, event: &str, data: Value) {

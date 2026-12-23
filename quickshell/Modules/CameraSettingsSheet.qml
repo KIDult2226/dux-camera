@@ -205,7 +205,7 @@ Rectangle {
                     Rectangle {
                         width: contentCol.width
                         height: 60
-                        topLeftRadius: 4; topRightRadius: 4; bottomLeftRadius: 20; bottomRightRadius: 20
+                        topLeftRadius: 4; topRightRadius: 4; bottomLeftRadius: 4; bottomRightRadius: 4
                         color: Style.surfaceContainerHigh
 
                         Row {
@@ -227,6 +227,38 @@ Rectangle {
                                 onToggled: value => {
                                     SettingsData.showGrid = value;
                                     SettingsData.save();
+                                }
+                            }
+                        }
+                    }
+
+                    // Front camera mirroring
+                    Rectangle {
+                        width: contentCol.width
+                        height: 60
+                        topLeftRadius: 4; topRightRadius: 4; bottomLeftRadius: 20; bottomRightRadius: 20
+                        color: Style.surfaceContainerHigh
+
+                        Row {
+                            anchors.fill: parent
+                            anchors.leftMargin: 16
+                            anchors.rightMargin: 12
+
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(80, parent.width - 64)
+                                spacing: 1
+                                StyledText { text: "前置镜像"; color: Style.surfaceText; font.pixelSize: Style.fontSizeMedium }
+                                StyledText { text: "前置预览/录像/照片水平镜像 (Braun 原生约定)"; color: Style.surfaceVariantText; font.pixelSize: Style.fontSizeXSmall }
+                            }
+                            DToggle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                hideText: true
+                                checked: SettingsData.mirrorFront
+                                onToggled: value => {
+                                    SettingsData.mirrorFront = value;
+                                    SettingsData.save();
+                                    Camera.applyMirrorFront();
                                 }
                             }
                         }

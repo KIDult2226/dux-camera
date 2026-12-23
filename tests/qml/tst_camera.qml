@@ -30,6 +30,7 @@ TestCase {
         SettingsData.beautyFilter = "natural";
         SettingsData.stockFilter = 4;
         SettingsData.stockBokeh = true;
+        SettingsData.mirrorFront = true;
     }
 
     function cam(id, facing, role) {
@@ -250,6 +251,26 @@ TestCase {
         tryCompare(Camera, "focusState", "timeout", 14000);
         verify(Camera.focusStatusText.indexOf("超时") >= 0);
         compare(Camera.focusStatusText.indexOf("已锁定"), -1, "timeout must not claim a lock");
+    }
+
+    function test_front_mirror_preference_reaches_backend() {
+        reset();
+        SettingsData.mirrorFront = false;
+        const front = cam("sc820acs", "front", "");
+        Camera.cameras = [front];
+        Camera.openCamera("sc820acs");
+        const open = Backend.takeCall("camera.open");
+        verify(open);
+        compare(open.params.mirror_front, false);
+        open.callback({ "id": "sc820acs", "sensor_width": 1632, "sensor_height": 1224,
+                        "lens": false, "frame_ring": "/dev/shm/mock.frame" });
+        SettingsData.mirrorFront = true;
+        Camera.applyMirrorFront();
+        const mirror = Backend.takeCall("camera.mirror");
+        verify(mirror);
+        compare(mirror.params.mirror_front, true);
+        mirror.callback({ "ok": true });
+        Camera.opening = false;
     }
 
     function test_thumbnail_uses_xdg_open_and_gallery_fallback() {

@@ -520,6 +520,84 @@ static void nv12_to_bgra_bt709(const unsigned char *nv12, int width, int height,
     }
 }
 
+int dx_flip_jpeg_file(const char *path, char *err, size_t err_len) {
+    if (!path) {
+        set_err(err, err_len, "flip jpeg", "null path");
+        return -1;
+    }
+    unsigned char *jpg = NULL;
+    size_t jpg_len = 0;
+    if (read_whole_file(path, &jpg, &jpg_len, err, err_len) != 0)
+        return -1;
+    tjhandle dec = tjInitDecompress();
+    tjhandle enc = NULL;
+    unsigned char *bgra = NULL;
+    unsigned char *out = NULL;
+    unsigned long out_size = 0;
+    int result = -1;
+    int width = 0, height = 0, subsamp = 0, colorspace = 0;
+    if (!dec) {
+        set_err(err, err_len, "flip jpeg init", tjGetErrorStr());
+        goto done;
+    }
+    if (tjDecompressHeader3(dec, jpg, (unsigned long)jpg_len, &width, &height,
+                            &subsamp, &colorspace) != 0) {
+        set_err(err, err_len, "flip jpeg header", tjGetErrorStr2(dec));
+        goto done;
+    }
+    if (width < 2 || height < 2 || (long long)width * height > 100000000LL) {
+        set_err(err, err_len, "flip jpeg dimensions", "invalid");
+        goto done;
+    }
+    bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
+    if (!bgra) {
+        set_err(err, err_len, "flip jpeg buffer", "out of memory");
+        goto done;
+    }
+    if (tjDecompress2(dec, jpg, (unsigned long)jpg_len, bgra, width, width * 4,
+                      height, TJPF_BGRA, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "flip jpeg decode", tjGetErrorStr2(dec));
+        goto done;
+    }
+    for (int y = 0; y < height; ++y) {
+        unsigned char *row = bgra + (size_t)y * (size_t)width * 4;
+        for (int x = 0; x < width / 2; ++x) {
+            unsigned char *a = row + (size_t)x * 4;
+            unsigned char *b = row + (size_t)(width - 1 - x) * 4;
+            for (int c = 0; c < 4; ++c) {
+                unsigned char t = a[c];
+                a[c] = b[c];
+                b[c] = t;
+            }
+        }
+    }
+    enc = tjInitCompress();
+    if (!enc) {
+        set_err(err, err_len, "flip jpeg compress init", tjGetErrorStr());
+        goto done;
+    }
+    if (tjCompress2(enc, bgra, width, width * 4, height, TJPF_BGRA, &out,
+                    &out_size, TJSAMP_420, 95, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "flip jpeg encode", tjGetErrorStr2(enc));
+        goto done;
+    }
+    if (write_atomic_file(path, out, (size_t)out_size, err, err_len) != 0)
+        goto done;
+    result = 0;
+
+done:
+    if (out)
+        tjFree(out);
+    if (enc)
+        tjDestroy(enc);
+    if (dec)
+        tjDestroy(dec);
+    if (bgra)
+        tjFree(bgra);
+    free(jpg);
+    return result;
+}
+
 int dx_jpeg_to_nv12_file(const char *src_path, const char *dst_path,
                          int *out_width, int *out_height, char *err,
                          size_t err_len) {

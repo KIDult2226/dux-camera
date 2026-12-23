@@ -1,0 +1,31 @@
+[Unit]
+Description=Y900 system camera broker (Braun hardware proxy, stock pipeline, front beauty)
+After=dbus.service braun.service
+Requires=braun.service
+ConditionPathExists=/usr/lib/dux-camera/duxcamera-broker
+
+[Service]
+Type=dbus
+BusName=org.braun
+ExecStart=/usr/lib/dux-camera/duxcamera-broker
+User=root
+Group=root
+SupplementaryGroups=video render
+StateDirectory=y900-camera
+Environment=Y900_BROKER_BUS_NAME=org.braun
+Environment=Y900_BROKER_HW_BUS=org.braun.hw
+Environment=Y900_CAMERA_CONFIG=/var/lib/y900-camera/config.json
+Restart=on-failure
+RestartSec=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/y900-camera /dev/shm /tmp
+ProtectHome=read-only
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

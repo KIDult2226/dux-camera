@@ -11,4 +11,5 @@ QtObject {
     property bool stockBokeh: true
     property bool recordAudio: true
     property string videoCodec: "h264"
+    property bool mirrorFront: true
 }

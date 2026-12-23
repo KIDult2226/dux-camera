@@ -410,7 +410,8 @@ Singleton {
         const selected = root.findCamera(root.cameras, id);
         root.cameraName = selected ? displayName(selected) : id;
         Backend.call("camera.open", {
-            "id": id
+            "id": id,
+            "mirror_front": SettingsData.mirrorFront
         }, res => {
             if (res.error) {
                 root.opening = false;
@@ -519,6 +520,17 @@ Singleton {
             return;
         Backend.call("camera.effects", root.effectsPayload(), res => {
             if (res.error)
+                root.errorMessage = String(res.error);
+        });
+    }
+
+    function applyMirrorFront() {
+        if (!Backend.connected || root.cameraId === "")
+            return;
+        Backend.call("camera.mirror", {
+            "mirror_front": SettingsData.mirrorFront
+        }, res => {
+            if (res.error && res.error !== "no camera is open")
                 root.errorMessage = String(res.error);
         });
     }

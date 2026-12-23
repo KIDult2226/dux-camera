@@ -432,7 +432,7 @@ fn take_photo(camera: &str, output: &Path) -> Result<Value, String> {
                     frames += 1;
                     if opened && !sent && frames >= 45 {
                         session
-                            .send(&Request::Shoot(shot), &[file.as_raw_fd()])
+                            .send(&Request::Shoot(shot, None), &[file.as_raw_fd()])
                             .map_err(|e| format!("Shoot: {e}"))?;
                         sent = true;
                     }
@@ -457,7 +457,7 @@ fn take_photo(camera: &str, output: &Path) -> Result<Value, String> {
         }
         if opened && !sent && frames >= 45 {
             session
-                .send(&Request::Shoot(shot), &[file.as_raw_fd()])
+                .send(&Request::Shoot(shot, None), &[file.as_raw_fd()])
                 .map_err(|e| format!("Shoot: {e}"))?;
             sent = true;
         }

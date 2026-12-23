@@ -9,7 +9,7 @@ use serde::Serialize;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue};
 
-use crate::braun_proto::{self, Reply, Request, Shared};
+use crate::braun_proto::{self, BeautyConfig, Reply, Request, Shared};
 
 const BUS_NAME: &str = "org.braun";
 const OBJECT_PATH: &str = "/org/braun";
@@ -29,14 +29,18 @@ pub struct CameraInfo {
     pub tuned: bool,
 }
 
-fn proxy() -> Result<Proxy<'static>, String> {
+fn proxy_named(bus_name: &str) -> Result<Proxy<'static>, String> {
     let connection = Connection::system().map_err(|e| format!("D-Bus system bus: {e}"))?;
-    Proxy::new_owned(connection, BUS_NAME, OBJECT_PATH, INTERFACE)
+    Proxy::new_owned(connection, bus_name.to_string(), OBJECT_PATH, INTERFACE)
         .map_err(|e| format!("Braun D-Bus proxy: {e}"))
 }
 
 pub fn cameras() -> Result<Vec<CameraInfo>, String> {
-    let cameras: Vec<HashMap<String, OwnedValue>> = proxy()?
+    cameras_from(BUS_NAME)
+}
+
+pub fn cameras_from(bus_name: &str) -> Result<Vec<CameraInfo>, String> {
+    let cameras: Vec<HashMap<String, OwnedValue>> = proxy_named(bus_name)?
         .get_property("Cameras")
         .map_err(|e| format!("Braun Cameras property: {e}"))?;
     Ok(cameras
@@ -85,11 +89,13 @@ pub struct BraunSession {
 
 impl BraunSession {
     pub fn connect() -> Result<Self, String> {
-        let socket: ZOwnedFd = proxy()?
-            .call("Connect", &())
-            .map_err(|e| format!("Braun Connect: {e}"))?;
+        Self::connect_named(BUS_NAME)
+    }
+
+    pub fn connect_named(bus_name: &str) -> Result<Self, String> {
+        let socket = connect_fd(bus_name)?;
         Ok(Self {
-            socket: socket.into(),
+            socket,
             shared: None,
         })
     }
@@ -156,8 +162,21 @@ impl BraunSession {
     }
 }
 
+pub fn connect_fd(bus_name: &str) -> Result<OwnedFd, String> {
+    let socket: ZOwnedFd = proxy_named(bus_name)?
+        .call("Connect", &())
+        .map_err(|e| format!("Braun Connect: {e}"))?;
+    Ok(socket.into())
+}
+
 pub fn open_camera(id: &str) -> Result<BraunSession, String> {
     let session = BraunSession::connect()?;
+    // Dux Camera applies its own user-adjustable beauty/filter pipeline; ask
+    // the system broker not to layer its fixed front beauty underneath it.
+    // Hardware braun without the broker simply ignores the unknown request.
+    session
+        .send(&Request::Configure(BeautyConfig::default()), &[])
+        .map_err(|e| format!("Braun Configure: {e}"))?;
     session
         .send(&Request::Open(id.to_string()), &[])
         .map_err(|e| format!("Braun Open({id}): {e}"))?;

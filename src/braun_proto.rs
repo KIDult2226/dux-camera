@@ -17,15 +17,43 @@ pub struct Controls {
     pub wb_ct: f32,
 }
 
+/// Per-session system beauty override. This request is consumed by the
+/// system camera broker; it is never forwarded to hardware braun.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeautyConfig {
+    pub enabled: bool,
+    pub smooth: f32,
+    pub whiten: f32,
+    pub rosy: f32,
+    pub warmth: f32,
+    pub saturation: f32,
+    pub mode: u8,
+}
+
+impl Default for BeautyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            smooth: 0.0,
+            whiten: 0.0,
+            rosy: 0.0,
+            warmth: 0.0,
+            saturation: 1.0,
+            mode: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Open(String),
     Close,
     Focus(f32, f32),
     Zoom(f32),
-    Shoot(u32),
+    Shoot(u32, Option<(u32, u32)>),
     Release(u32),
     Controls(Controls),
+    Configure(BeautyConfig),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,9 +126,13 @@ impl Request {
                 out.push(4);
                 out.extend_from_slice(&zoom.to_le_bytes());
             }
-            Request::Shoot(shot) => {
+            Request::Shoot(shot, size) => {
                 out.push(5);
                 out.extend_from_slice(&shot.to_le_bytes());
+                if let Some((width, height)) = size {
+                    out.extend_from_slice(&width.to_le_bytes());
+                    out.extend_from_slice(&height.to_le_bytes());
+                }
             }
             Request::Release(slot) => {
                 out.push(6);
@@ -114,12 +146,112 @@ impl Request {
                 out.extend_from_slice(&c.gain.to_le_bytes());
                 out.extend_from_slice(&c.wb_ct.to_le_bytes());
             }
+            Request::Configure(c) => {
+                out.push(8);
+                out.push(c.enabled as u8);
+                out.extend_from_slice(&c.smooth.to_le_bytes());
+                out.extend_from_slice(&c.whiten.to_le_bytes());
+                out.extend_from_slice(&c.rosy.to_le_bytes());
+                out.extend_from_slice(&c.warmth.to_le_bytes());
+                out.extend_from_slice(&c.saturation.to_le_bytes());
+                out.push(c.mode);
+            }
         }
         out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        let mut reader = Reader(rest);
+        Some(match kind {
+            1 => Request::Open(reader.rest()),
+            2 => Request::Close,
+            3 => Request::Focus(reader.f32()?, reader.f32()?),
+            4 => Request::Zoom(reader.f32()?),
+            5 => {
+                let shot = reader.u32()?;
+                let size = reader.u32().zip(reader.u32());
+                Request::Shoot(shot, size.filter(|&(w, h)| w > 0 && h > 0))
+            }
+            6 => Request::Release(reader.u32()?),
+            7 => Request::Controls(Controls {
+                manual: reader.take::<1>()?[0] != 0,
+                ev: reader.f32()?,
+                exposure_us: reader.f32()?,
+                gain: reader.f32()?,
+                wb_ct: reader.f32()?,
+            }),
+            8 => Request::Configure(BeautyConfig {
+                enabled: reader.take::<1>()?[0] != 0,
+                smooth: reader.f32()?,
+                whiten: reader.f32()?,
+                rosy: reader.f32()?,
+                warmth: reader.f32()?,
+                saturation: reader.f32()?,
+                mode: reader.take::<1>()?[0],
+            }),
+            _ => return None,
+        })
     }
 }
 
 impl Reply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Reply::Opened {
+                width,
+                height,
+                lens,
+                slots,
+                slot_bytes,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                out.push(*lens as u8);
+                out.extend_from_slice(&slots.to_le_bytes());
+                out.extend_from_slice(&slot_bytes.to_le_bytes());
+            }
+            Reply::Frame {
+                slot,
+                width,
+                height,
+                sequence,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                out.extend_from_slice(&sequence.to_le_bytes());
+            }
+            Reply::Captured(shot) => {
+                out.push(3);
+                out.extend_from_slice(&shot.to_le_bytes());
+            }
+            Reply::Saved(shot) => {
+                out.push(4);
+                out.extend_from_slice(&shot.to_le_bytes());
+            }
+            Reply::Focused { x, y, position } => {
+                out.push(8);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&position.to_le_bytes());
+            }
+            Reply::Failed(shot, text) => {
+                out.push(5);
+                out.extend_from_slice(&shot.to_le_bytes());
+                let mut end = text.len().min(MAX_MESSAGE - 8);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.extend_from_slice(&text.as_bytes()[..end]);
+            }
+        }
+        out
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let (&kind, rest) = bytes.split_first()?;
         let mut reader = Reader(rest);
@@ -294,6 +426,23 @@ impl Shared {
         }
         Some(unsafe { std::slice::from_raw_parts(self.data.add(offset), length) })
     }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self._fd.as_raw_fd()
+    }
+
+    pub fn write(&self, offset: usize, data: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(data.len()) else {
+            return false;
+        };
+        if end > self.length {
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.data.add(offset), data.len());
+        }
+        true
+    }
 }
 
 impl Drop for Shared {
@@ -306,4 +455,22 @@ impl Drop for Shared {
 
 pub fn pollee_fd(fd: BorrowedFd<'_>) -> RawFd {
     fd.as_raw_fd()
+}
+
+/// Creates a connected SOCK_SEQPACKET pair, the transport Braun's session
+/// protocol uses.
+pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
