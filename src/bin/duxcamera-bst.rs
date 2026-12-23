@@ -401,6 +401,7 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
     let camera_id = optional_i32(args, "camera-id", 0);
     let blur_level = optional_i32(args, "blur-level", 50);
     let rotation = optional_i32(args, "rotation", 0);
+    let is_tex = optional_i32(args, "is-tex", 0) != 0;
     let face_rect_spec = args.map.get("face-rect");
     let face_cascade = args.map.get("face-cascade").map(PathBuf::from);
 
@@ -456,7 +457,7 @@ fn run_bokeh(args: &Args) -> Result<(), String> {
             frame_type,
             config_c.as_ptr(),
             model_c.as_ptr(),
-            0,
+            is_tex as u16,
             camera_id,
         )
     };
@@ -695,6 +696,7 @@ fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
     let assets_dir = PathBuf::from(required(args, "assets-dir")?);
     let frame_type = optional_i32(args, "frame-type", 1);
     let camera_id = optional_i32(args, "camera-id", 0);
+    let is_tex = optional_i32(args, "is-tex", 0) != 0;
     let cascade_path = args
         .map
         .get("face-cascade")
@@ -746,7 +748,7 @@ fn run_serve_bokeh(args: &Args, mut stdout: File) -> Result<(), String> {
             frame_type,
             config_c.as_ptr(),
             model_c.as_ptr(),
-            0,
+            is_tex as u16,
             camera_id,
         )
     };
@@ -954,6 +956,32 @@ fn run_filter(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_faces(args: &Args) -> Result<(), String> {
+    let width: usize = required(args, "width")?.parse().map_err(|_| "bad width")?;
+    let height: usize = required(args, "height")?.parse().map_err(|_| "bad height")?;
+    let input_path = required(args, "input")?;
+    let cascade_path = args
+        .map
+        .get("face-cascade")
+        .map(PathBuf::from)
+        .ok_or("missing face-cascade")?;
+    let cascade = face_haar::Cascade::load(&cascade_path)?;
+    let frame = read_input(input_path, width, height)?;
+    let faces = face_haar::detect_y(&cascade, &frame[..width * height], width, height);
+    let list: Vec<String> = faces
+        .iter()
+        .take(8)
+        .map(|f| format!("[{},{},{},{}]", f.x, f.y, f.w, f.h))
+        .collect();
+    println!(
+        "{{\"ok\":true,\"mode\":\"faces\",\"width\":{},\"height\":{},\"faces\":[{}]}}",
+        width,
+        height,
+        list.join(",")
+    );
+    Ok(())
+}
+
 fn run_scene(args: &Args) -> Result<(), String> {
     let lib_dir = PathBuf::from(required(args, "lib-dir")?);
     let assets_dir = PathBuf::from(required(args, "assets-dir")?);
@@ -1071,6 +1099,7 @@ fn main() {
     }
     let result = match args.mode.as_str() {
         "bokeh" => run_bokeh(&args),
+        "faces" => run_faces(&args),
         "scene" => run_scene(&args),
         "filter" => run_filter(&args),
         "serve-filter" => run_serve_filter(&args, serve_proto.take().expect("serve protocol fd")),

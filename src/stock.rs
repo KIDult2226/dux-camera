@@ -218,6 +218,89 @@ pub fn bst_scene_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, Str
     }))
 }
 
+pub fn bst_detect_faces_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, String> {
+    if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
+        return Err("invalid preview frame".into());
+    }
+    let (detect_w, detect_h, owned) = if width > 800 || height > 600 {
+        let w = width as usize;
+        let h = height as usize;
+        let scale = (800.0 / w as f32).min(600.0 / h as f32);
+        let tw = ((w as f32 * scale) as usize).max(2) & !1;
+        let th = ((h as f32 * scale) as usize).max(2) & !1;
+        let mut scaled = vec![0u8; tw * th * 4];
+        for y in 0..th {
+            let sy = (y * h / th).min(h - 1);
+            for x in 0..tw {
+                let sx = (x * w / tw).min(w - 1);
+                let src = (sy * w + sx) * 4;
+                let dst = (y * tw + x) * 4;
+                scaled[dst..dst + 4].copy_from_slice(&bgra[src..src + 4]);
+            }
+        }
+        (tw as u32, th as u32, Some(scaled))
+    } else {
+        (width, height, None)
+    };
+    let source = owned.as_deref().unwrap_or(bgra);
+    let (w, h, nv12) =
+        crate::nv12::bgra_to_nv12(source, detect_w as usize, detect_h as usize);
+    if w == 0 || h == 0 {
+        return Err("invalid preview frame".into());
+    }
+    let input = temp_path("nv12");
+    std::fs::write(&input, &nv12).map_err(|e| format!("write faces input: {e}"))?;
+    let cascade = bst_assets_dir().join("face.xml");
+    let args = vec![
+        "--width".into(),
+        w.to_string(),
+        "--height".into(),
+        h.to_string(),
+        "--input".into(),
+        input.to_string_lossy().into_owned(),
+        "--face-cascade".into(),
+        cascade.to_string_lossy().into_owned(),
+    ];
+    let result = run_bst_json("faces", &args, &[]);
+    let _ = std::fs::remove_file(&input);
+    let value = result?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("face detection failed")
+            .to_string());
+    }
+    let mut faces = Vec::new();
+    if let Some(list) = value.get("faces").and_then(Value::as_array) {
+        for face in list {
+            let Some(rect) = face.as_array() else { continue };
+            if rect.len() != 4 { continue; }
+            let (Some(x), Some(y), Some(fw), Some(fh)) = (
+                rect[0].as_f64(),
+                rect[1].as_f64(),
+                rect[2].as_f64(),
+                rect[3].as_f64(),
+            ) else { continue };
+            // Return normalized coordinates so the UI is independent of the
+            // downscale used for Haar detection.
+            faces.push(json!({
+                "x": (x / w as f64).clamp(0.0, 1.0),
+                "y": (y / h as f64).clamp(0.0, 1.0),
+                "w": (fw / w as f64).clamp(0.0, 1.0),
+                "h": (fh / h as f64).clamp(0.0, 1.0),
+            }));
+        }
+    }
+    Ok(json!({
+        "engine": "stock-face-haar",
+        "count": faces.len(),
+        "faces": faces,
+        "frame_width": width,
+        "frame_height": height,
+    }))
+}
+
 pub fn bst_filter_nv12(
     input: &Path,
     output: &Path,
@@ -379,11 +462,12 @@ pub struct LiveEffects {
     pub stock_filter: Option<u32>,
     pub filter_strength: u32,
     pub bokeh: bool,
+    pub beauty: Option<crate::beauty::BeautySettings>,
 }
 
 impl LiveEffects {
     pub fn active(&self) -> bool {
-        self.stock_filter.is_some() || self.bokeh
+        self.stock_filter.is_some() || self.bokeh || self.beauty.is_some()
     }
 }
 
@@ -594,7 +678,8 @@ impl LiveStockProcessor {
             self.bokeh = None;
             self.bokeh_error = None;
         }
-        if filter_no.is_none() && !effects.bokeh {
+        let beauty_active = effects.beauty.is_some();
+        if filter_no.is_none() && !effects.bokeh && !beauty_active {
             return false;
         }
         if width < 2
@@ -605,11 +690,19 @@ impl LiveStockProcessor {
         {
             return false;
         }
+        let mut changed = false;
+        if let Some(beauty) = effects.beauty.as_ref() {
+            beauty.apply_bgra(bgra, width, height);
+            changed = true;
+        }
+        if filter_no.is_none() && !effects.bokeh {
+            return changed;
+        }
         let (w, h, mut nv12) = crate::nv12::bgra_to_nv12(bgra, width, height);
         if w != width || h != height {
-            return false;
+            return changed;
         }
-        let mut changed = false;
+        let mut changed_stock = false;
         if effects.bokeh {
             if self.bokeh.is_none() && self.bokeh_error.is_none() {
                 let args = vec![
@@ -638,7 +731,7 @@ impl LiveStockProcessor {
                 match worker.bokeh_frame(&mut nv12, width as u32, height as u32, 50, 0) {
                     Ok(applied) => {
                         if applied {
-                            changed = true;
+                            changed_stock = true;
                         }
                     }
                     Err(error) => failure = Some(error),
@@ -685,7 +778,7 @@ impl LiveStockProcessor {
                 ) {
                     Ok(applied) => {
                         if applied {
-                            changed = true;
+                            changed_stock = true;
                         }
                     }
                     Err(error) => failure = Some(error),
@@ -697,13 +790,13 @@ impl LiveStockProcessor {
                 self.filter_error = Some(error);
             }
         }
-        if changed {
+        if changed_stock {
             let out = crate::nv12::nv12_to_bgra(&nv12, width, height);
             if out.len() == bgra.len() {
                 bgra.copy_from_slice(&out);
             }
         }
-        changed
+        changed || changed_stock
     }
 }
 

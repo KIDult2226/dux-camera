@@ -15,31 +15,6 @@ Item {
         return 4.0 / 3.0;
     }
     property bool cover: true
-    readonly property bool beautyActive: SettingsData.beautyEnabled &&
-        (SettingsData.beautySmooth > 0 || SettingsData.beautyWhiten > 0 ||
-         SettingsData.beautyRosy > 0 || SettingsData.beautyFilter !== "natural")
-
-    function beautyVector() {
-        return Qt.vector4d(
-            SettingsData.beautySmooth / 100.0,
-            SettingsData.beautyWhiten / 100.0,
-            SettingsData.beautyRosy / 100.0,
-            SettingsData.beautyEnabled ? 1.0 : 0.0
-        );
-    }
-    function lookVector() {
-        let warmth = 0.18;
-        let mode = 0;
-        if (SettingsData.beautyFilter === "warm") {
-            warmth = 0.6;
-            mode = 1;
-        } else if (SettingsData.beautyFilter === "zrdy") {
-            warmth = 0.25;
-            mode = 2;
-        }
-        return Qt.vector4d(warmth, 0.0, 1.02, mode);
-    }
-
     clip: true
     visible: Camera.framePath !== ""
 
@@ -63,34 +38,32 @@ Item {
                 frameSeq: Camera.frameSeq
             }
         }
-    }
 
-    ShaderEffectSource {
-        id: sourceTexture
-        sourceItem: root.beautyActive ? previewFrame : null
-        live: root.beautyActive
-        hideSource: root.beautyActive
-        recursive: false
-        smooth: true
-        sourceRect: Qt.rect(0, 0, previewFrame.width, previewFrame.height)
-        textureSize: Qt.size(Math.max(1, Math.min(2048, Math.round(previewFrame.width * (Screen.devicePixelRatio || 1)))),
-                              Math.max(1, Math.min(2048, Math.round(previewFrame.height * (Screen.devicePixelRatio || 1)))))
-    }
+        Item {
+            id: faceOverlay
+            x: previewFrame.x
+            y: previewFrame.y
+            width: previewFrame.width
+            height: previewFrame.height
+            clip: true
+            visible: Camera.faceRects.length > 0
+            z: 5
 
-    ShaderEffect {
-        id: effect
-        visible: root.beautyActive
-        x: previewFrame.x
-        y: previewFrame.y
-        width: previewFrame.width
-        height: previewFrame.height
-        property variant source: sourceTexture
-        property vector4d beauty: root.beautyVector()
-        property vector4d look: root.lookVector()
-        property vector4d texelInfo: Qt.vector4d(
-            1.0 / Math.max(1, Camera.previewWidth),
-            1.0 / Math.max(1, Camera.previewHeight),
-            0.0, 0.0)
-        fragmentShader: Qt.resolvedUrl("../Common/Shaders/beauty.frag.qsb")
+            Repeater {
+                model: Camera.faceRects
+                Rectangle {
+                    required property var modelData
+                    x: modelData.x * faceOverlay.width
+                    y: modelData.y * faceOverlay.height
+                    width: modelData.w * faceOverlay.width
+                    height: modelData.h * faceOverlay.height
+                    radius: 8
+                    color: "transparent"
+                    border.width: 2
+                    border.color: Theme.primary
+                    opacity: 0.95
+                }
+            }
+        }
     }
 }

@@ -42,6 +42,8 @@ Singleton {
     property string sceneLabel: "场景未识别"
     property string sceneError: ""
     property bool sceneBusy: false
+    property var faceRects: []
+    property bool faceBusy: false
     property bool proManual: false
     property real proEv: 0
     property real proExposureMs: 10
@@ -101,6 +103,7 @@ Singleton {
                 root.errorMessage = "";
                 hdrFirstTimer.restart();
                 sceneFirstTimer.restart();
+                faceFirstTimer.restart();
                 root.applyEffects();
                 if (root.mode === "night")
                     root.sendControlsRaw(false, 0.8, 0, 0, 0);
@@ -128,6 +131,8 @@ Singleton {
             root.sceneError = "";
             root.sceneId = -1;
             root.sceneLabel = "场景未识别";
+            root.faceRects = [];
+            root.faceBusy = false;
         });
         Backend.subscribe("camera.failed", data => {
             root.opening = false;
@@ -377,7 +382,8 @@ Singleton {
         return {
             "stock_filter": SettingsData.stockFilter,
             "filter_strength": 10,
-            "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video")
+            "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
+            "beauty": root.beautyPayload()
         };
     }
 
@@ -486,10 +492,27 @@ Singleton {
     }
 
     function openGallery() {
-        if (root.lastThumbPath !== "")
-            Quickshell.execDetached(["dgallery", "ipc", "ui.open", "path=" + root.lastThumbPath]);
-        else
-            Quickshell.execDetached(["dgallery"]);
+        if (root.lastThumbPath !== "") {
+            // Let the desktop's default image/gallery handler open the exact
+            // capture; fall back to Dux Gallery's IPC if xdg-open is absent.
+            Quickshell.execDetached(["xdg-open", root.lastThumbPath]);
+            return;
+        }
+        Quickshell.execDetached(["dgallery"]);
+    }
+
+    function detectFaces() {
+        if (!root.ready || root.faceBusy)
+            return;
+        root.faceBusy = true;
+        Backend.call("algo.detect_faces", null, res => {
+            root.faceBusy = false;
+            if (!res || res.error) {
+                root.faceRects = [];
+                return;
+            }
+            root.faceRects = Array.isArray(res.faces) ? res.faces : [];
+        });
     }
 
     function dismissFocus() {
@@ -522,6 +545,21 @@ Singleton {
         function onStockBokehChanged() {
             root.applyEffects();
         }
+        function onBeautyEnabledChanged() {
+            root.applyEffects();
+        }
+        function onBeautySmoothChanged() {
+            root.applyEffects();
+        }
+        function onBeautyWhitenChanged() {
+            root.applyEffects();
+        }
+        function onBeautyRosyChanged() {
+            root.applyEffects();
+        }
+        function onBeautyFilterChanged() {
+            root.applyEffects();
+        }
     }
 
     onModeChanged: root.applyEffects()
@@ -552,6 +590,20 @@ Singleton {
         repeat: true
         running: root.ready && !root.recording
         onTriggered: root.detectScene()
+    }
+
+    Timer {
+        id: faceFirstTimer
+        interval: 700
+        onTriggered: root.detectFaces()
+    }
+
+    Timer {
+        id: facePollTimer
+        interval: 850
+        repeat: true
+        running: root.ready
+        onTriggered: root.detectFaces()
     }
 
     Timer {

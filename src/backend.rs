@@ -238,6 +238,7 @@ impl Backend {
                     "stock_filter": next.stock_filter,
                     "filter_strength": next.filter_strength,
                     "bokeh": next.bokeh,
+                    "beauty": next.beauty.is_some(),
                     "bst_available": bst_ok,
                     "note": bst_note,
                 }))
@@ -248,7 +249,7 @@ impl Backend {
                 let (loaded, note) = self.stock.available();
                 let (bst_available, bst_note) = crate::stock::bst_available();
                 Ok(json!({
-                    "beauty_preview": "gpu-shader",
+                    "beauty_preview": "live-cpu-beauty",
                     "stock_libraries": {
                         "loaded": loaded,
                         "direct_load_probed": true,
@@ -258,7 +259,7 @@ impl Backend {
                     },
                     "bst": {
                         "available": bst_available,
-                        "engines": ["scene", "bokeh", "filter"],
+                        "engines": ["scene", "bokeh", "filter", "faces"],
                         "photo_scope": "still_filter_and_bokeh",
                         "preview_scope": "live_filter_and_bokeh",
                         "video_scope": "live_filter_and_bokeh",
@@ -284,6 +285,10 @@ impl Backend {
                     obj.insert("frame_height".into(), json!(height));
                 }
                 Ok(result)
+            }
+            "algo.detect_faces" => {
+                let (width, height, bgra) = self.ring.snapshot()?;
+                crate::stock::bst_detect_faces_bgra(width, height, &bgra)
             }
             "ui.show" => Ok(json!({"ok": true})),
             "ui.quit" => {
@@ -533,7 +538,10 @@ impl Backend {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => default_video_path(),
         };
-        let recorder = Recorder::start(path.clone(), codec, fps, bitrate, gop, audio, beauty);
+        // Beauty is already applied in the live preview/video pipeline
+        // (LiveEffects); keep the Recorder hook empty to avoid baking twice.
+        let _ = beauty;
+        let recorder = Recorder::start(path.clone(), codec, fps, bitrate, gop, audio, None);
         let path_string = recorder.path.clone();
         let rec_codec = recorder.codec.as_str().to_string();
         *active.recorder.lock().unwrap_or_else(|p| p.into_inner()) = Some(recorder);
@@ -575,7 +583,10 @@ impl Backend {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         match recorder.stop() {
-            Ok(summary) => {
+            Ok(mut summary) => {
+                if effects_snapshot.beauty.is_some() {
+                    summary.beauty_baked = true;
+                }
                 let result = recording_json(&summary, dropped, Some(&effects_snapshot));
                 emit_to(&self.subscribers, "recording.saved", result.clone());
                 Ok(result)
@@ -609,10 +620,15 @@ fn parse_live_effects(params: &Value, current: &LiveEffects) -> LiveEffects {
         .get("bokeh")
         .and_then(Value::as_bool)
         .unwrap_or(current.bokeh);
+    let beauty = match params.get("beauty") {
+        Some(value) => BeautySettings::from_json(value),
+        None => current.beauty.clone(),
+    };
     LiveEffects {
         stock_filter,
         filter_strength: if filter_strength == 0 { 10 } else { filter_strength },
         bokeh,
+        beauty,
     }
 }
 

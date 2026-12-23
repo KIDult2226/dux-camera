@@ -5,12 +5,19 @@ fn main() {
     cc::Build::new()
         .file("native/iris_enc.c")
         .file("native/audio_enc.c")
-        .file("native/beauty.c")
         .flag_if_supported("-std=c11")
         .flag_if_supported("-Wall")
         .flag_if_supported("-Wextra")
         .opt_level(2)
         .compile("iris_enc");
+    cc::Build::new()
+        .file("native/beauty.c")
+        .flag_if_supported("-std=c11")
+        .flag_if_supported("-Wall")
+        .flag_if_supported("-Wextra")
+        .opt_level(3)
+        .flag_if_supported("-ffast-math")
+        .compile("beauty");
     println!("cargo:rustc-link-lib=pulse-simple");
     println!("cargo:rustc-link-lib=pulse");
     println!("cargo:rustc-link-lib=fdk-aac");

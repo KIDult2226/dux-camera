@@ -5,29 +5,29 @@ Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 
 ## 当前能力
 
 - **预览**：通过 Braun 相机服务打开 `ov02b10` / `ov13b10` / `sc820acs`，共享内存帧环读取 800×600 BGRA 预览；QML 插件 `DuxCamera` 用 `QtRhi` 直接上传纹理，不经过 QImage/CPU 拷贝。
-- **拍照**：请求 Braun JPEG，保存到 `~/Pictures/DuxCamera/IMG_*.jpg`，显示最近拍摄缩略图，点击缩略图打开 Dux 图库。
+- **拍照**：请求 Braun JPEG，保存到 `~/Pictures/DuxCamera/IMG_*.jpg`，显示最近拍摄缩略图，点击缩略图用系统默认图库/图片查看器（`xdg-open`）打开该照片。
 - **硬件录像**：直接 V4L2 `/dev/video16`（Iris 编码器）状态化 M2M，NV12 输入 → H.264/HEVC，内置纯 Rust MP4 封装（ftyp/moov/mdat、PTS/DTS、样本表）。无 ffmpeg/GStreamer 子进程。保存到 `~/Videos/DuxCamera/VID_*.mp4`。
 - **录像音频**：默认从 PipeWire/PulseAudio 默认输入源采集 48 kHz 立体声（`libpulse-simple` 直接进程内采集），`libfdk-aac` 编码 AAC-LC 128 kbps，写入 MP4 第二轨（mp4a/esds）；设置面板可关闭（`recordAudio`，关闭后仅视频轨）；CLI `record` 默认带音频，可用 `--no-audio` 关闭。
 - **录像期间拍照**：支持录像中抓拍 JPEG（`camera.shoot` 与录像并行），状态机防止重复触发。
 - **UI**：全屏取景 + Dux 玻璃控件，Plain 模式条（夜景/人像/拍照/录像/专业）、变焦 1×/1.5×/2×、前后摄切换、对焦环、构图网格、三摄选择、设置面板（主题/透明度/网格/HEVC/录音/图库刷新）、美颜面板（磨皮/美白/红润/滤镜）。
-- **GPU 美颜预览**：`quickshell/Common/Shaders/beauty.frag` → `beauty.frag.qsb`，单 pass 5×5 皮肤蒙版柔化、美白、红润、暖阳/清透滤镜；`beauty_enabled` 关闭或三项为 0 且原生滤镜时走零拷贝原始预览路径。
-- **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览 shader 相同的皮肤蒙版/9-tap 加权柔化/美白/红润/滤镜公式处理（`native/beauty.c`）；录像时在 BGRA→NV12 之前逐帧烘焙（800×600 30fps 实测 0 丢帧），CPU 复用线程局部蒙版缓冲。可直接回答“保存的照片/视频是否带美颜”。
+- **实时美颜预览**：后端 `LiveStockProcessor` 对每帧 BGRA 应用 `native/beauty.c` 的皮肤蒙版柔化、美白、红润与暖阳/清透 look，预览与录像共用同一处理帧；`beauty_enabled` 关闭或三项为 0 且原生滤镜时不计算。QML 负责显示与美颜面板调节，不再叠加旧 `beauty.frag` shader。
+- **美颜烘焙**：保存 JPEG 时用 `libjpeg-turbo` 解码/重编码，按与预览相同的皮肤蒙版/柔化/美白/红润/滤镜公式处理（`native/beauty.c`，-O3 -ffast-math）；录像使用 live 管线的同一处理后帧，不再重复烘焙。
 - **Dux 联动**：`matugen`/Dux 主题、`settings.json` 持久化；拍照后刷新图库。
 
 ## 重要边界（当前迭代）
 
 - **专业/夜景模式**：Braun 服务当前协议仅有 `Open/Close/Focus/Zoom/Shoot/Release`，没有手动 ISO/快门/白平衡/曝光补偿或夜景多帧输入；因此专业/夜景模式仍复用自动拍照/录像链路，未伪造传感器手动参数。
 - **录像分辨率**：Braun 预览帧固定 800×600（sensor 1600×1200），当前 MP4 视频轨为 800×600@30fps；更高分辨率录像需要 Braun/ISP 提供更大帧或直接走 CamX/ISP 管线。
-- **美颜烘焙代价**：照片为 CPU 单张处理（1600×1200 级，几百毫秒内）；录像为 CPU 逐帧烘焙（800×600 30fps 实测无丢帧）；关闭美颜后退回原始链路，不做计算。
+- **美颜处理代价**：照片为 CPU 单张处理（1600×1200 级，几百毫秒内）；实时预览 1600×1200 美颜用可分离 3-tap 实现，-O3 -ffast-math 后板端实测与关闭时同为约 22 fps；关闭美颜退回首帧原始链路。
 - **录像音频同步**：音频与视频轨起点相差约几十毫秒（PulseAudio 首帧缓冲延迟），未写入 edit list 精确剪辑；播放器可正常播放。
-- **闭源算法库**：ArcSoft HDRD（`algo.detect_hdr`）已接线；BST AI 场景（`algo.detect_scene`，预览 800×600）、单摄虚化（人像拍照/人像与录像实时预览与录像）和原厂滤镜 0..7（Cool/Film/Fresh/LOMO/New York/Pink/Sakura/Sunny，预览/拍照/录像）已接入 `duxcamera-bst` 持久 worker；Meishe 美颜仍仅完成 direct-load 探测（原厂 `com_zui_camera.lic`/`ms_face106_v3.0.0.model` 等资产已定位，JNI/EGL/资产包管线未接线）。原厂 `.so`/模型不随包分发，见 `docs/stock-algorithm-probe.md`。
+- **闭源算法库**：ArcSoft HDRD（`algo.detect_hdr`）已接线；BST AI 场景（`algo.detect_scene`，预览 800×600）、单摄虚化（人像拍照/人像与录像实时预览与录像）和原厂滤镜 0..7（Cool/Film/Fresh/LOMO/New York/Pink/Sakura/Sunny，预览/拍照/录像）已接入 `duxcamera-bst` 持久 worker；预览人脸检测 `algo.detect_faces` 返回归一化框并叠加到 QML 画面；Meishe 美颜仍仅完成 direct-load 探测（原厂 `com_zui_camera.lic`/`ms_face106_v3.0.0.model` 等资产已定位，JNI/EGL/资产包管线未接线）。原厂 `.so`/模型不随包分发，见 `docs/stock-algorithm-probe.md`。
 - 本应用面向 Y900（aarch64）的 Braun 服务；其他机器无 `/dev/video16` 或 Braun 时只能查看 UI。
 
 
 ## 原厂算法接线与专业控制
 
 - **ArcSoft HDRD**（`libarcsoft_hdr_detection.so` + `libmpbase.so`）：已通过 `src/stock.rs` + `src/bin/duxcamera-stock.rs` 接入 `algo.status` / `algo.detect_hdr` IPC，并在 QML 中显示原始分数/类别，可用于 HDR 场景提示。原厂库不随包分发；把固件解包目录传给 `duxcamera stock-prepare <SRC_DIR>`，它会在 `~/.local/share/dux-camera/stock/{libs,assets}` 生成清除 Android ELF 版本引用并跳过静态构造的私有库副本，并复制 BST 场景/单摄虚化/滤镜所需模型与 cfg（shim 由包安装到 `/usr/lib/dux-camera/stock-shims`）。也可用 `DUXCAMERA_STOCK_DIR` 覆盖目录。
-- **BST AI 场景 / 单摄虚化 / 原厂滤镜**：`src/bin/duxcamera-bst.rs` 直接调用原厂 C/C++ 入口：`BstAISceneCore`（预览场景 ID 0..10 + 未识别）、`BstSingleBokeh`（人像 mode 拍照/预览/录像，未检测到人脸保留原图）、`bstFilterInit/bstProcessFilter`（滤镜 0..7，原厂强度 10）。后端在预览相机线程通过 `serve-filter` / `serve-bokeh` 持久 worker 处理 NV12 帧并发布到共享帧环，录像复用同一处理后帧；拍照仍在保存 JPEG 后按需处理。BST 预览内置人脸检测读取 `assets/face.xml`（Rust Haar）。录像在慢速效果（人脸虚化约 110–150 ms/帧）下会用上一帧补齐时间戳，保持 MP4 与音频时长正确。预览虚化使用 still 模型（原厂 preview 模型 CPU 路径返回 -9）；滤镜约 4–5 ms/帧，无脸虚化约 10 ms/帧。Meishe 美颜仍未接线。
+- **BST AI 场景 / 单摄虚化 / 原厂滤镜**：`src/bin/duxcamera-bst.rs` 直接调用原厂 C/C++ 入口：`BstAISceneCore`（预览场景 ID 0..10 + 未识别）、`BstSingleBokeh`（人像 mode 拍照/预览/录像，未检测到人脸保留原图）、`bstFilterInit/bstProcessFilter`（滤镜 0..7，原厂强度 10）。后端在预览相机线程通过 `serve-filter` / `serve-bokeh` 持久 worker 处理 NV12 帧并发布到共享帧环，录像复用同一处理后帧；拍照仍在保存 JPEG 后按需处理。BST 预览内置人脸检测读取 `assets/face.xml`（Rust Haar）；`duxcamera-bst faces` 与后端 `algo.detect_faces` 每 850 ms 采样预览帧，QML 在 `CameraPreviewSurface` 叠加人脸框。录像在慢速效果（人脸虚化约 110–150 ms/帧）下会用上一帧补齐时间戳，保持 MP4 与音频时长正确。预览虚化使用 still 模型（原厂 preview 模型 CPU 路径返回 -9）；滤镜约 4–5 ms/帧，无脸虚化约 10 ms/帧。Meishe 美颜仍未接线。
 - **专业/夜景**：需配套新版 `braun`（`2026.12.23.r16+`）的 `Controls` 协议扩展。`camera.controls` IPC 支持手动快门（微秒）、模拟增益、手动白平衡色温，以及自动 EV 补偿；专业模式面板提供手动开关、EV、快门、ISO、白平衡控制，夜景模式调用 `ev=+0.8` 让 Braun 自动曝光与其 16 帧包围合成变亮。旧版 Braun 会拒绝或忽略该扩展。
 - **录像分辨率**：Braun `PREVIEW_CELLS` 提升到 2048 后，前置 SC820ACS 预览/录像为 1632×1224@30fps（Iris 硬件 H.264/HEVC，2 秒 60 帧 0 丢帧实测），后置 OV02B10 仍为 800×600（2×2 cell 预览设计的上限；全传感器 1600×1200 预览需另写逐像素 demosaic shader）。
 

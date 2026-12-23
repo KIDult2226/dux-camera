@@ -74,97 +74,133 @@ static float *ensure_mask(size_t count) {
     return mask_scratch;
 }
 
+static void beauty_h_row(const uint8_t *bgra, int width, int height, int y,
+                         const float *masks, float *out) {
+    (void)height;
+    const uint8_t *row = bgra + (size_t)y * (size_t)width * 4;
+    const float *mrow = masks + (size_t)y * (size_t)width;
+    const float a = 0.274f;
+    const float b = 0.402f;
+    for (int x = 0; x < width; ++x) {
+        int xl = x > 0 ? x - 1 : 0;
+        int xr = x + 1 < width ? x + 1 : width - 1;
+        const uint8_t *pl = row + (size_t)xl * 4;
+        const uint8_t *pc = row + (size_t)x * 4;
+        const uint8_t *pr = row + (size_t)xr * 4;
+        float ml = mrow[xl], mc = mrow[x], mr = mrow[xr];
+        float r = a * ml * pl[2] + b * mc * pc[2] + a * mr * pr[2];
+        float g = a * ml * pl[1] + b * mc * pc[1] + a * mr * pr[1];
+        float bl = a * ml * pl[0] + b * mc * pc[0] + a * mr * pr[0];
+        out[x * 4 + 0] = r;
+        out[x * 4 + 1] = g;
+        out[x * 4 + 2] = bl;
+        out[x * 4 + 3] = a * ml + b * mc + a * mr;
+    }
+}
+
 void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                     float whiten, float rosy, float warmth, float saturation,
                     int mode) {
     if (!bgra || width <= 0 || height <= 0)
         return;
-    size_t w = (size_t)width;
-    size_t h = (size_t)height;
-    float *masks = ensure_mask(w * h);
-    if (!masks) {
-        // Fallback: apply global look without skin-selective processing.
-        smooth = whiten = rosy = 0.0f;
+    const size_t w = (size_t)width;
+    const size_t h = (size_t)height;
+    const size_t count = w * h;
+    const int selective = (smooth + whiten + rosy) > 0.001f;
+    float *masks = NULL;
+    if (selective) {
+        masks = ensure_mask(count);
+        if (!masks) {
+            // Fallback: apply global look only.
+            smooth = whiten = rosy = 0.0f;
+        }
     }
     if (masks) {
         for (size_t y = 0; y < h; ++y) {
             const uint8_t *row = bgra + y * w * 4;
             for (size_t x = 0; x < w; ++x) {
-                float b = row[x * 4 + 0] * (1.0f / 255.0f);
+                float bl = row[x * 4 + 0] * (1.0f / 255.0f);
                 float g = row[x * 4 + 1] * (1.0f / 255.0f);
                 float r = row[x * 4 + 2] * (1.0f / 255.0f);
-                masks[y * w + x] = skin_mask(r, g, b);
+                masks[y * w + x] = skin_mask(r, g, bl);
             }
         }
-    }
-    int selective = (smooth + whiten + rosy) > 0.001f && masks != NULL;
-    for (size_t y = 0; y < h; ++y) {
-        for (size_t x = 0; x < w; ++x) {
-            size_t idx = y * w + x;
-            uint8_t *px = bgra + idx * 4;
-            float b = px[0] * (1.0f / 255.0f);
-            float g = px[1] * (1.0f / 255.0f);
-            float r = px[2] * (1.0f / 255.0f);
-            float mask = masks ? masks[idx] : 0.0f;
-            if (selective) {
-                float br = 0.20f * r;
-                float bg = 0.20f * g;
-                float bb = 0.20f * b;
-                float bw = 0.20f;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    int ny = (int)y + dy;
-                    if (ny < 0)
-                        ny = 0;
-                    else if (ny >= (int)h)
-                        ny = (int)h - 1;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0)
-                            continue;
-                        int nx = (int)x + dx;
-                        if (nx < 0)
-                            nx = 0;
-                        else if (nx >= (int)w)
-                            nx = (int)w - 1;
-                        const uint8_t *np = bgra + ((size_t)ny * w + (size_t)nx) * 4;
-                        float tb = np[0] * (1.0f / 255.0f);
-                        float tg = np[1] * (1.0f / 255.0f);
-                        float tr = np[2] * (1.0f / 255.0f);
-                        float tap_mask = 0.35f + 0.65f * masks[(size_t)ny * w + (size_t)nx];
-                        float weight = (dx == 0 || dy == 0) ? 0.11f : 0.075f;
-                        float ww = weight * tap_mask;
-                        br += tr * ww;
-                        bg += tg * ww;
-                        bb += tb * ww;
-                        bw += ww;
-                    }
+        float *rows = (float *)malloc(3 * w * 4 * sizeof(float));
+        if (!rows) {
+            masks = NULL;
+            smooth = whiten = rosy = 0.0f;
+        } else {
+            float *prev = rows;
+            float *cur = rows + w * 4;
+            float *next = rows + 2 * w * 4;
+            beauty_h_row(bgra, width, height, 0, masks, prev);
+            memcpy(cur, prev, w * 4 * sizeof(float));
+            const float a = 0.274f;
+            const float b = 0.402f;
+            for (size_t y = 0; y < h; ++y) {
+                int yn = (int)y + 1 < height ? (int)y + 1 : height - 1;
+                beauty_h_row(bgra, width, height, yn, masks, next);
+                uint8_t *row = bgra + y * w * 4;
+                const float *maskrow = masks + y * w;
+                for (size_t x = 0; x < w; ++x) {
+                    float hp = prev[x * 4 + 3];
+                    float hc = cur[x * 4 + 3];
+                    float hn = next[x * 4 + 3];
+                    float ws = a * hp + b * hc + a * hn;
+                    float inv = ws > 0.001f ? 1.0f / ws : 0.0f;
+                    float br = (a * prev[x * 4 + 0] + b * cur[x * 4 + 0] + a * next[x * 4 + 0]) * inv;
+                    float bg = (a * prev[x * 4 + 1] + b * cur[x * 4 + 1] + a * next[x * 4 + 1]) * inv;
+                    float bb = (a * prev[x * 4 + 2] + b * cur[x * 4 + 2] + a * next[x * 4 + 2]) * inv;
+                    uint8_t *px = row + x * 4;
+                    float bl = px[0] * (1.0f / 255.0f);
+                    float g = px[1] * (1.0f / 255.0f);
+                    float r = px[2] * (1.0f / 255.0f);
+                    float mask = maskrow[x];
+                    float edge = 1.0f - smoothstepf(0.06f, 0.22f,
+                        fabsf(luma(r, g, bl) - luma(br, bg, bb)));
+                    float blend = smooth * mask * edge * 0.82f;
+                    r += (br - r) * blend;
+                    g += (bg - g) * blend;
+                    bl += (bb - bl) * blend;
+                    float lift = 0.25f * whiten * mask;
+                    r = r + (1.0f - (1.0f - r) * (1.0f - lift) - r) * 0.85f;
+                    g = g + (1.0f - (1.0f - g) * (1.0f - lift) - g) * 0.85f;
+                    bl = bl + (1.0f - (1.0f - bl) * (1.0f - lift) - bl) * 0.85f;
+                    float add = rosy * mask * 0.75f;
+                    r += 0.075f * add;
+                    g += 0.012f * add;
+                    bl += 0.028f * add;
+                    r = clampf(r, 0.0f, 1.0f);
+                    g = clampf(g, 0.0f, 1.0f);
+                    bl = clampf(bl, 0.0f, 1.0f);
+                    apply_look(&r, &g, &bl, warmth, saturation, mode);
+                    px[0] = (uint8_t)(clampf(bl, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                    px[3] = 255;
                 }
-                br /= (bw > 0.001f ? bw : 0.001f);
-                bg /= (bw > 0.001f ? bw : 0.001f);
-                bb /= (bw > 0.001f ? bw : 0.001f);
-                float edge = 1.0f - smoothstepf(0.06f, 0.22f, fabsf(luma(r, g, b) - luma(br, bg, bb)));
-                float blend = smooth * mask * edge * 0.82f;
-                r += (br - r) * blend;
-                g += (bg - g) * blend;
-                b += (bb - b) * blend;
-
-                float lift = 0.25f * whiten * mask;
-                r = r + (1.0f - (1.0f - r) * (1.0f - lift) - r) * 0.85f;
-                g = g + (1.0f - (1.0f - g) * (1.0f - lift) - g) * 0.85f;
-                b = b + (1.0f - (1.0f - b) * (1.0f - lift) - b) * 0.85f;
-
-                float add = rosy * mask * 0.75f;
-                r += 0.075f * add;
-                g += 0.012f * add;
-                b += 0.028f * add;
+                float *tmp = prev;
+                prev = cur;
+                cur = next;
+                next = tmp;
             }
-            r = clampf(r, 0.0f, 1.0f);
-            g = clampf(g, 0.0f, 1.0f);
-            b = clampf(b, 0.0f, 1.0f);
-            apply_look(&r, &g, &b, warmth, saturation, mode);
-            px[0] = (uint8_t)(clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);
-            px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-            px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-            px[3] = 255;
+            free(rows);
+        }
+    }
+    if (!masks) {
+        for (size_t y = 0; y < h; ++y) {
+            uint8_t *row = bgra + y * w * 4;
+            for (size_t x = 0; x < w; ++x) {
+                uint8_t *px = row + x * 4;
+                float bl = px[0] * (1.0f / 255.0f);
+                float g = px[1] * (1.0f / 255.0f);
+                float r = px[2] * (1.0f / 255.0f);
+                apply_look(&r, &g, &bl, warmth, saturation, mode);
+                px[0] = (uint8_t)(clampf(bl, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[3] = 255;
+            }
         }
     }
 }

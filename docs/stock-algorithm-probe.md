@@ -106,7 +106,7 @@ helper spawns (still uses the same LUTs, single-threaded).
   probed only; stock assets `com_zui_camera.lic`, `ms_face106_v3.0.0.model`,
   `warm.mslut`, `zrDY.mslut` are located, but the Meishe JNI native-method
   table, EGL/GLES render core, asset package manager and license plumbing are
-  not wired. The clean-room GPU beauty shader and CPU beauty bake remain the
+  not wired. The clean-room CPU beauty pipeline (preview/video/photo) and Haar face box remain the
   active beauty path.
 - Static C++ constructors are still skipped for the private library copies;
   BST bokeh/scene need selective `.init_array` entries (`safe`), while the
