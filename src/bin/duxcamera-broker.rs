@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedValue, Value};
 use zbus::{fdo, interface};
@@ -915,6 +915,7 @@ impl Broker {
         };
         let mut fd: c_int = -1;
         let mut worker: Option<(Arc<AtomicBool>, JoinHandle<()>)> = None;
+        let mut last_worker_exit: Option<Instant> = None;
         loop {
             if fd < 0 {
                 let opened = unsafe {
@@ -941,9 +942,25 @@ impl Broker {
                 }
             }
             if fd >= 0 {
+                if let Some((_, join)) = worker.as_ref() {
+                    if join.is_finished() {
+                        if let Some((_, join)) = worker.take() {
+                            let _ = join.join();
+                        }
+                        last_worker_exit = Some(Instant::now());
+                    }
+                }
                 let streaming = sysfs_attr(&sysfs, "capture_streaming").unwrap_or(0);
                 let want = streaming > 0;
-                if want && worker.is_none() {
+                if !want {
+                    if let Some((stop, join)) = worker.take() {
+                        stop.store(true, Ordering::Relaxed);
+                        let _ = join.join();
+                        last_worker_exit = Some(Instant::now());
+                    }
+                } else if worker.is_none()
+                    && last_worker_exit.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+                {
                     let stop = Arc::new(AtomicBool::new(false));
                     let broker = self.clone();
                     let stop_worker = stop.clone();
@@ -955,11 +972,6 @@ impl Broker {
                         });
                     if let Ok(join) = joined {
                         worker = Some((stop, join));
-                    }
-                } else if !want {
-                    if let Some((stop, join)) = worker.take() {
-                        stop.store(true, Ordering::Relaxed);
-                        let _ = join.join();
                     }
                 }
             }
