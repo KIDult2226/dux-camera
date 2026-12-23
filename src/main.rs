@@ -111,6 +111,7 @@ fn cmd_run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let ring_path = ring.path().to_string();
     let backend = Backend::new(ring.clone());
     let socket_path = runtime_socket_path();
     let _ = std::fs::remove_file(&socket_path);
@@ -152,6 +153,9 @@ fn cmd_run(args: &[String]) -> i32 {
     ];
     let code = run_runtime_args(&runtime_args);
     drop(backend);
+    // The IPC accept thread holds another Arc<Backend>/FrameRing reference;
+    // process exit skips its Drop, so unlink the SHM ring explicitly here.
+    let _ = std::fs::remove_file(&ring_path);
     let _ = std::fs::remove_file(&socket_path);
     code
 }

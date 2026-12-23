@@ -305,16 +305,13 @@ impl Backend {
             }
             "ui.show" => Ok(json!({"ok": true})),
             "ui.quit" => {
-                thread::spawn(|| {
-                    thread::sleep(Duration::from_millis(60));
-                    let pid = std::process::id();
-                    let _ = std::fs::remove_file(format!("/dev/shm/duxcamera-{pid}.frame"));
-                    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("/tmp"));
-                    let _ = std::fs::remove_file(runtime.join(format!("duxcamera-{pid}.sock")));
-                    std::process::exit(0);
-                });
+                // The QML side calls Qt.quit() after this response. Never
+                // call process::exit() from a backend thread while the Qt
+                // render thread is still alive: it bypasses QCoreApplication
+                // teardown and crashes the Quickshell runtime on exit.
+                if let Err(error) = self.close_camera() {
+                    eprintln!("duxcamera: close camera on quit: {error}");
+                }
                 Ok(json!({"ok": true}))
             }
             other => Err(format!("unknown method: {other}")),

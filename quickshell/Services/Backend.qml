@@ -16,6 +16,7 @@ Singleton {
     property var pendingCalls: ({})
     property var topicHandlers: ({})
     property int lastCallId: 0
+    property bool quitRequested: false
 
     signal showRequested
     signal openRequested(var payload)
@@ -49,11 +50,17 @@ Singleton {
     }
 
     function quit() {
+        if (quitRequested)
+            return;
+        quitRequested = true;
         if (!connected) {
             Qt.quit();
             return;
         }
-        call("ui.quit", null, null);
+        // Let the backend close the camera / finalize any active recording
+        // before Qt tears down the scene graph. The backend no longer exits
+        // the process from its IPC thread.
+        call("ui.quit", null, () => Qt.quit());
     }
 
     function handleLine(line) {
