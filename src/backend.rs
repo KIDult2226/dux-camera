@@ -49,6 +49,7 @@ struct ActiveCamera {
     effects: Arc<Mutex<LiveEffects>>,
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
+    lens: Arc<AtomicBool>,
 }
 
 struct ShotJob {
@@ -183,8 +184,18 @@ impl Backend {
             "camera.focus" => {
                 let x = param_f32(params, "x").ok_or_else(|| "missing x".to_string())?;
                 let y = param_f32(params, "y").ok_or_else(|| "missing y".to_string())?;
+                let lens = self
+                    .camera
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|active| active.lens.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                if !lens {
+                    return Ok(json!({"ok": true, "fixed_focus": true, "lens": false}));
+                }
                 self.send_request(&Request::Focus(x, y), &[])?;
-                Ok(json!({"ok": true}))
+                Ok(json!({"ok": true, "fixed_focus": false, "lens": true}))
             }
             "camera.zoom" => {
                 let zoom = param_f32(params, "zoom").unwrap_or(1.0).max(1.0);
@@ -239,6 +250,7 @@ impl Backend {
                     "filter_strength": next.filter_strength,
                     "bokeh": next.bokeh,
                     "beauty": next.beauty.is_some(),
+                    "denoise": next.denoise,
                     "bst_available": bst_ok,
                     "note": bst_note,
                 }))
@@ -324,6 +336,7 @@ impl Backend {
         }));
         let shot_jobs = Arc::new(Mutex::new(HashMap::new()));
         let recorder = Arc::new(Mutex::new(None::<Recorder>));
+        let lens_state = Arc::new(AtomicBool::new(false));
         let subscribers = self.subscribers.clone();
         let ring = self.ring.clone();
         let (opened_tx, opened_rx) = mpsc::channel::<Result<OpenedInfo, String>>();
@@ -334,6 +347,7 @@ impl Backend {
         let effects_thread = effects.clone();
         let shots_thread = shot_jobs.clone();
         let recorder_thread = recorder.clone();
+        let lens_thread = lens_state.clone();
         let stop_thread = stop.clone();
         let join = thread::Builder::new()
             .name(format!("braun-{id}"))
@@ -348,6 +362,7 @@ impl Backend {
                     effects_thread,
                     shots_thread,
                     recorder_thread,
+                    lens_thread,
                     opened_tx,
                 );
                 let _ = result;
@@ -362,6 +377,7 @@ impl Backend {
             effects,
             shot_jobs,
             recorder,
+            lens: lens_state,
         };
         *self.camera.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
         match opened_rx.recv_timeout(Duration::from_secs(8)) {
@@ -624,11 +640,16 @@ fn parse_live_effects(params: &Value, current: &LiveEffects) -> LiveEffects {
         Some(value) => BeautySettings::from_json(value),
         None => current.beauty.clone(),
     };
+    let denoise = params
+        .get("denoise")
+        .and_then(Value::as_bool)
+        .unwrap_or(current.denoise);
     LiveEffects {
         stock_filter,
         filter_strength: if filter_strength == 0 { 10 } else { filter_strength },
         bokeh,
         beauty,
+        denoise,
     }
 }
 
@@ -673,6 +694,7 @@ fn camera_thread(
     effects: Arc<Mutex<LiveEffects>>,
     shot_jobs: Arc<Mutex<HashMap<u32, ShotJob>>>,
     recorder: Arc<Mutex<Option<Recorder>>>,
+    lens: Arc<AtomicBool>,
     opened_tx: mpsc::Sender<Result<OpenedInfo, String>>,
 ) {
     let mut opened = false;
@@ -692,16 +714,17 @@ fn camera_thread(
                         Reply::Opened {
                             width,
                             height,
-                            lens,
+                            lens: lens_available,
                             ..
                         } => {
                             opened = true;
                             result_sent = true;
+                            lens.store(lens_available, Ordering::Relaxed);
                             let info = OpenedInfo {
                                 id: id.clone(),
                                 width,
                                 height,
-                                lens,
+                                lens: lens_available,
                                 ring: ring.path().to_string(),
                             };
                             let _ = opened_tx.send(Ok(info));
@@ -712,7 +735,7 @@ fn camera_thread(
                                     "id": id,
                                     "width": width,
                                     "height": height,
-                                    "lens": lens,
+                                    "lens": lens_available,
                                     "frame_ring": ring.path(),
                                 }),
                             );

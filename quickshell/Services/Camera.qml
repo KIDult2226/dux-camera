@@ -383,7 +383,8 @@ Singleton {
             "stock_filter": SettingsData.stockFilter,
             "filter_strength": 10,
             "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
-            "beauty": root.beautyPayload()
+            "beauty": root.beautyPayload(),
+            "denoise": true
         };
     }
 
@@ -437,7 +438,9 @@ Singleton {
                 "beauty": root.beautyPayload(),
                 "stock_filter": SettingsData.stockFilter,
                 "filter_strength": 10,
-                "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video")
+                "bokeh": SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
+                "beauty": root.beautyPayload(),
+                "denoise": true
             }, res => {
                 if (res.error) {
                     root.recordingBusy = false;
@@ -479,7 +482,10 @@ Singleton {
         root.focusRingVisible = true;
         root.focusRequested(x, y);
         if (root.streaming)
-            Backend.call("camera.focus", {"x": x, "y": y}, null);
+            Backend.call("camera.focus", {"x": x, "y": y}, res => {
+                if (res && res.fixed_focus)
+                    root.toast("定焦镜头 · 已锁定");
+            });
     }
 
     function setZoom(value) {

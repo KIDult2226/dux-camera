@@ -463,11 +463,12 @@ pub struct LiveEffects {
     pub filter_strength: u32,
     pub bokeh: bool,
     pub beauty: Option<crate::beauty::BeautySettings>,
+    pub denoise: bool,
 }
 
 impl LiveEffects {
     pub fn active(&self) -> bool {
-        self.stock_filter.is_some() || self.bokeh || self.beauty.is_some()
+        self.denoise || self.stock_filter.is_some() || self.bokeh || self.beauty.is_some()
     }
 }
 
@@ -679,7 +680,7 @@ impl LiveStockProcessor {
             self.bokeh_error = None;
         }
         let beauty_active = effects.beauty.is_some();
-        if filter_no.is_none() && !effects.bokeh && !beauty_active {
+        if !effects.denoise && filter_no.is_none() && !effects.bokeh && !beauty_active {
             return false;
         }
         if width < 2
@@ -691,6 +692,10 @@ impl LiveStockProcessor {
             return false;
         }
         let mut changed = false;
+        if effects.denoise {
+            crate::beauty::denoise_bgra(bgra, width, height);
+            changed = true;
+        }
         if let Some(beauty) = effects.beauty.as_ref() {
             beauty.apply_bgra(bgra, width, height);
             changed = true;

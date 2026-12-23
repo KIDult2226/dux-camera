@@ -74,6 +74,74 @@ static float *ensure_mask(size_t count) {
     return mask_scratch;
 }
 
+static _Thread_local uint16_t *denoise_rows = NULL;
+static _Thread_local size_t denoise_capacity = 0;
+
+static uint16_t *ensure_denoise(size_t count) {
+    if (count > denoise_capacity) {
+        uint16_t *next = (uint16_t *)realloc(denoise_rows, count * sizeof(uint16_t));
+        if (!next)
+            return NULL;
+        denoise_rows = next;
+        denoise_capacity = count;
+    }
+    return denoise_rows;
+}
+
+/// Fast edge-preserving-ish preview denoise: blur chroma fully and keep a
+/// fraction of the original luma detail. 3x3 binomial in two passes.
+void dx_denoise_bgra(uint8_t *bgra, int width, int height) {
+    if (!bgra || width < 2 || height < 2)
+        return;
+    const size_t w = (size_t)width;
+    const size_t h = (size_t)height;
+    uint16_t *rows = ensure_denoise(w * h * 3);
+    if (!rows)
+        return;
+    for (size_t y = 0; y < h; ++y) {
+        const uint8_t *row = bgra + y * w * 4;
+        uint16_t *dst = rows + y * w * 3;
+        for (size_t x = 0; x < w; ++x) {
+            size_t xl = x > 0 ? x - 1 : 0;
+            size_t xr = x + 1 < w ? x + 1 : w - 1;
+            const uint8_t *pl = row + xl * 4;
+            const uint8_t *pc = row + x * 4;
+            const uint8_t *pr = row + xr * 4;
+            uint16_t *d = dst + x * 3;
+            d[0] = (uint16_t)(pl[0] + 2 * pc[0] + pr[0]);
+            d[1] = (uint16_t)(pl[1] + 2 * pc[1] + pr[1]);
+            d[2] = (uint16_t)(pl[2] + 2 * pc[2] + pr[2]);
+        }
+    }
+    for (size_t y = 0; y < h; ++y) {
+        size_t yu = y > 0 ? y - 1 : 0;
+        size_t yd = y + 1 < h ? y + 1 : h - 1;
+        uint8_t *row = bgra + y * w * 4;
+        const uint16_t *ru = rows + yu * w * 3;
+        const uint16_t *rc = rows + y * w * 3;
+        const uint16_t *rd = rows + yd * w * 3;
+        for (size_t x = 0; x < w; ++x) {
+            const uint16_t *u = ru + x * 3;
+            const uint16_t *c = rc + x * 3;
+            const uint16_t *d = rd + x * 3;
+            int br = (int)((u[0] + 2 * c[0] + d[0] + 8) >> 4);
+            int bg = (int)((u[1] + 2 * c[1] + d[1] + 8) >> 4);
+            int bb = (int)((u[2] + 2 * c[2] + d[2] + 8) >> 4);
+            uint8_t *px = row + x * 4;
+            int y0 = (54 * px[2] + 183 * px[1] + 19 * px[0]) >> 8;
+            int yb = (54 * br + 183 * bg + 19 * bb) >> 8;
+            int detail = (y0 - yb) * 3 / 8;
+            int r = br + detail;
+            int g = bg + detail;
+            int b = bb + detail;
+            px[0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            px[1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+            px[2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+            px[3] = 255;
+        }
+    }
+}
+
 static void beauty_h_row(const uint8_t *bgra, int width, int height, int y,
                          const float *masks, float *out, int radius) {
     (void)height;
@@ -127,7 +195,7 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
                 masks[y * w + x] = skin_mask(r, g, bl);
             }
         }
-        int radius = (width + 799) / 800;
+        int radius = (width + 1999) / 2000;
         if (radius < 1) radius = 1;
         if (radius > 3) radius = 3;
         const int ring = 2 * radius + 1;

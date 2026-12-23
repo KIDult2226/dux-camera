@@ -102,7 +102,7 @@ FloatingWindow {
 
     Timer {
         id: focusTimer
-        interval: 850
+        interval: 1500
         onTriggered: {
             window.focusVisible = false;
             Camera.dismissFocus();
@@ -318,6 +318,7 @@ FloatingWindow {
 
     Rectangle {
         id: focusMarker
+        z: 20
         visible: window.focusVisible
         x: window.focusX * window.width - width / 2
         y: window.focusY * window.height - height / 2

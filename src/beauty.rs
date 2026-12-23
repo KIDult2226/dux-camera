@@ -16,6 +16,7 @@ extern "C" {
         saturation: f32,
         mode: c_int,
     );
+    fn dx_denoise_bgra(bgra: *mut u8, width: c_int, height: c_int);
     fn dx_beauty_jpeg_file(
         path: *const c_char,
         smooth: f32,
@@ -99,6 +100,15 @@ pub fn nv12_to_jpeg_file(src: &str, width: usize, height: usize, dst: &str, qual
         return Err(format!("nv12_to_jpeg: {}", c_error(&err)));
     }
     Ok(())
+}
+
+pub fn denoise_bgra(bgra: &mut [u8], width: usize, height: usize) {
+    if width < 2 || height < 2 || bgra.len() < width * height * 4 {
+        return;
+    }
+    unsafe {
+        dx_denoise_bgra(bgra.as_mut_ptr(), width as c_int, height as c_int);
+    }
 }
 
 #[derive(Clone, Debug)]
