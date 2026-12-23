@@ -45,24 +45,111 @@ int __gnu_strerror_r(int errnum, char *buf, size_t buflen) {
     return 0;
 }
 
-/* libandroid / libjnigraphics stubs: enough to resolve and load code that
- * only touches these when an Android asset/bitmap API is actually used. */
-typedef struct AAsset AAsset;
-typedef struct AAssetDir AAssetDir;
-typedef struct AAssetManager AAssetManager;
-AAssetManager *AAssetManager_fromJava(void *env, void *javaAssetManager) { (void)env; (void)javaAssetManager; return NULL; }
+/* libandroid asset manager backed by DUXCAMERA_STOCK_ASSETS. Stock Meishe
+ * reads its license/model/LUT via AAssetManager_open; BST helpers use the
+ * same assets tree but do not touch this API. */
+#include <dirent.h>
+#include <limits.h>
+#include <sys/stat.h>
+
+typedef struct AAsset {
+    FILE *fp;
+    long length;
+} AAsset;
+typedef struct AAssetDir {
+    DIR *dir;
+    char root[PATH_MAX];
+    char path[PATH_MAX];
+    struct dirent *entry;
+} AAssetDir;
+typedef struct AAssetManager {
+    char root[PATH_MAX];
+    int initialized;
+} AAssetManager;
+
+static void asset_root_init(AAssetManager *m) {
+    if (!m || m->initialized) return;
+    const char *root = getenv("DUXCAMERA_STOCK_ASSETS");
+    if (!root || !*root) root = ".";
+    snprintf(m->root, sizeof(m->root), "%s", root);
+    m->initialized = 1;
+}
+
+static AAssetManager g_asset_manager;
+
+AAssetManager *AAssetManager_fromJava(void *env, void *javaAssetManager) {
+    (void)env; (void)javaAssetManager;
+    asset_root_init(&g_asset_manager);
+    return &g_asset_manager;
+}
 AAssetManager *AAssetManager_fromJava_dup(void *env, void *m) { return AAssetManager_fromJava(env, m); }
-AAssetDir *AAssetManager_openDir(AAssetManager *m, const char *name) { (void)m; (void)name; return NULL; }
-AAsset *AAssetManager_open(AAssetManager *m, const char *name, int mode) { (void)m; (void)name; (void)mode; return NULL; }
-const char *AAssetDir_getNextFileName(AAssetDir *d) { (void)d; return NULL; }
-void AAssetDir_close(AAssetDir *d) { (void)d; }
-int AAsset_read(AAsset *a, void *buf, size_t count) { (void)a; (void)buf; (void)count; return -1; }
-void AAsset_close(AAsset *a) { (void)a; }
-off_t AAsset_seek(AAsset *a, off_t offset, int whence) { (void)a; (void)offset; (void)whence; return -1; }
-long long AAsset_seek64(AAsset *a, long long offset, int whence) { (void)a; (void)offset; (void)whence; return -1; }
-int64_t AAsset_getLength64(AAsset *a) { (void)a; return 0; }
-int AAsset_getLength(AAsset *a) { (void)a; return 0; }
-int64_t AAsset_getRemainingLength64(AAsset *a) { (void)a; return 0; }
+AAssetDir *AAssetManager_openDir(AAssetManager *m, const char *name) {
+    if (!m) return NULL;
+    asset_root_init(m);
+    AAssetDir *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    snprintf(d->root, sizeof(d->root), "%s", m->root);
+    snprintf(d->path, sizeof(d->path), "%s/%s", m->root, name && *name ? name : "");
+    d->dir = opendir(d->path);
+    if (!d->dir) { free(d); return NULL; }
+    return d;
+}
+const char *AAssetDir_getNextFileName(AAssetDir *d) {
+    if (!d || !d->dir) return NULL;
+    d->entry = readdir(d->dir);
+    while (d->entry && (!strcmp(d->entry->d_name, ".") || !strcmp(d->entry->d_name, "..")))
+        d->entry = readdir(d->dir);
+    return d->entry ? d->entry->d_name : NULL;
+}
+void AAssetDir_close(AAssetDir *d) {
+    if (!d) return;
+    if (d->dir) closedir(d->dir);
+    free(d);
+}
+AAsset *AAssetManager_open(AAssetManager *m, const char *name, int mode) {
+    (void)mode;
+    if (!m || !name) return NULL;
+    asset_root_init(m);
+    char path[PATH_MAX];
+    const char *rel = name;
+    if (!strncmp(rel, "assets:/", 8)) rel += 8;
+    while (*rel == '/') rel++;
+    snprintf(path, sizeof(path), "%s/%s", m->root, rel);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    AAsset *a = calloc(1, sizeof(*a));
+    if (!a) { fclose(fp); return NULL; }
+    a->fp = fp;
+    a->length = len < 0 ? 0 : len;
+    return a;
+}
+int AAsset_read(AAsset *a, void *buf, size_t count) {
+    if (!a || !a->fp) return -1;
+    return (int)fread(buf, 1, count, a->fp);
+}
+void AAsset_close(AAsset *a) {
+    if (!a) return;
+    if (a->fp) fclose(a->fp);
+    free(a);
+}
+off_t AAsset_seek(AAsset *a, off_t offset, int whence) {
+    if (!a || !a->fp) return -1;
+    if (fseeko(a->fp, offset, whence) != 0) return -1;
+    return ftello(a->fp);
+}
+long long AAsset_seek64(AAsset *a, long long offset, int whence) {
+    return (long long)AAsset_seek(a, (off_t)offset, whence);
+}
+int64_t AAsset_getLength64(AAsset *a) { return a ? (int64_t)a->length : 0; }
+int AAsset_getLength(AAsset *a) { return a ? (int)a->length : 0; }
+int64_t AAsset_getRemainingLength64(AAsset *a) {
+    if (!a || !a->fp) return 0;
+    long pos = ftell(a->fp);
+    return pos < 0 ? 0 : (int64_t)(a->length - pos);
+}
 
 int AndroidBitmap_getInfo(void *env, void *jbitmap, void *info) { (void)env; (void)jbitmap; (void)info; return -1; }
 int AndroidBitmap_lockPixels(void *env, void *jbitmap, void **addr) { (void)env; (void)jbitmap; if (addr) *addr = NULL; return -1; }
@@ -111,6 +198,104 @@ int __system_property_get(const char *name, char *value) {
     if (value)
         value[0] = '\0';
     return 0;
+}
+/* Bionic and glibc use different langinfo item numbers. libc++'s locale
+ * calls nl_langinfo(51); glibc returns an invalid "pointer" for that bionic
+ * item, so validate the result and fall back to a safe empty string. */
+/* Android bionic's pthread_attr_t is 56 bytes while glibc aarch64's is 64
+ * bytes. Stock NDK libc++ allocates bionic-sized attr objects (often on the
+ * stack next to a canary); letting glibc write 64 bytes corrupts them.
+ * Keep bionic attr state in a side table and translate at pthread_create. */
+#include <pthread.h>
+typedef struct { void *key; size_t stack_size; int detach; int used; } DuxAttr;
+static DuxAttr dux_attrs[64];
+static pthread_mutex_t dux_attrs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static DuxAttr *dux_attr_find(void *key, int create) {
+    for (int i = 0; i < 64; i++) if (dux_attrs[i].used && dux_attrs[i].key == key) return &dux_attrs[i];
+    if (!create) return NULL;
+    for (int i = 0; i < 64; i++) if (!dux_attrs[i].used) {
+        dux_attrs[i].used = 1; dux_attrs[i].key = key; dux_attrs[i].stack_size = 0; dux_attrs[i].detach = 0;
+        return &dux_attrs[i];
+    }
+    return NULL;
+}
+int pthread_attr_init(pthread_attr_t *attr) {
+    memset(attr, 0, 56);
+    pthread_mutex_lock(&dux_attrs_lock);
+    dux_attr_find(attr, 1);
+    pthread_mutex_unlock(&dux_attrs_lock);
+    return 0;
+}
+int pthread_attr_destroy(pthread_attr_t *attr) {
+    pthread_mutex_lock(&dux_attrs_lock);
+    DuxAttr *r = dux_attr_find(attr, 0);
+    if (r) r->used = 0;
+    pthread_mutex_unlock(&dux_attrs_lock);
+    return 0;
+}
+int pthread_attr_setdetachstate(pthread_attr_t *attr, int state) {
+    pthread_mutex_lock(&dux_attrs_lock);
+    DuxAttr *r = dux_attr_find(attr, 1);
+    if (r) r->detach = state;
+    pthread_mutex_unlock(&dux_attrs_lock);
+    return 0;
+}
+int pthread_attr_setstacksize(pthread_attr_t *attr, size_t size) {
+    pthread_mutex_lock(&dux_attrs_lock);
+    DuxAttr *r = dux_attr_find(attr, 1);
+    if (r) r->stack_size = size;
+    pthread_mutex_unlock(&dux_attrs_lock);
+    return 0;
+}
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void*), void *arg) {
+    static int (*real_create)(pthread_t*, const pthread_attr_t*, void *(*)(void*), void*) = NULL;
+    if (!real_create) real_create = dlsym(RTLD_NEXT, "pthread_create");
+    DuxAttr saved = {0};
+    int found = 0;
+    if (attr) {
+        pthread_mutex_lock(&dux_attrs_lock);
+        DuxAttr *r = dux_attr_find((void*)attr, 0);
+        if (r) { saved = *r; found = 1; }
+        pthread_mutex_unlock(&dux_attrs_lock);
+    }
+    if (!found) return real_create(thread, attr, start, arg);
+    static int (*real_init)(pthread_attr_t*) = NULL;
+    static int (*real_setdetach)(pthread_attr_t*, int) = NULL;
+    static int (*real_setstack)(pthread_attr_t*, size_t) = NULL;
+    static int (*real_destroy)(pthread_attr_t*) = NULL;
+    if (!real_init) real_init = dlsym(RTLD_NEXT, "pthread_attr_init");
+    if (!real_setdetach) real_setdetach = dlsym(RTLD_NEXT, "pthread_attr_setdetachstate");
+    if (!real_setstack) real_setstack = dlsym(RTLD_NEXT, "pthread_attr_setstacksize");
+    if (!real_destroy) real_destroy = dlsym(RTLD_NEXT, "pthread_attr_destroy");
+    pthread_attr_t ga;
+    real_init(&ga);
+    if (saved.detach) real_setdetach(&ga, saved.detach);
+    if (saved.stack_size) real_setstack(&ga, saved.stack_size);
+    int ret = real_create(thread, &ga, start, arg);
+    real_destroy(&ga);
+    return ret;
+}
+
+char *nl_langinfo(int item) {
+    static char empty[] = "";
+    static char codeset[] = "UTF-8";
+    if (item == 14) return codeset; /* CODESET in both bionic and glibc */
+    static char *(*real)(int);
+    if (!real) real = dlsym(RTLD_NEXT, "nl_langinfo");
+    if (!real) return empty;
+    char *p = real(item);
+    if ((uintptr_t)p < 0x10000u) return empty;
+    return p;
+}
+char *nl_langinfo_l(int item, void *locale) {
+    static char empty[] = "";
+    static char *(*real)(int, void *);
+    if (!real) real = dlsym(RTLD_NEXT, "nl_langinfo_l");
+    if (!real) return empty;
+    char *p = real(item, locale);
+    if ((uintptr_t)p < 0x10000u) return empty;
+    return p;
 }
 
 /* Bionic code resolves stderr/stdout to the `__sF` array above, while glibc
@@ -206,6 +391,56 @@ int fclose(FILE *stream) {
     if (!real)
         real = dlsym(RTLD_NEXT, "fclose");
     return real(map_stream(stream));
+}
+int fseek(FILE *stream, long offset, int whence) {
+    static int (*real)(FILE *, long, int);
+    if (!real) real = dlsym(RTLD_NEXT, "fseek");
+    return real(map_stream(stream), offset, whence);
+}
+int fseeko(FILE *stream, off_t offset, int whence) {
+    static int (*real)(FILE *, off_t, int);
+    if (!real) real = dlsym(RTLD_NEXT, "fseeko");
+    return real(map_stream(stream), offset, whence);
+}
+long ftell(FILE *stream) {
+    static long (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "ftell");
+    return real(map_stream(stream));
+}
+off_t ftello(FILE *stream) {
+    static off_t (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "ftello");
+    return real(map_stream(stream));
+}
+void rewind(FILE *stream) {
+    static void (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "rewind");
+    real(map_stream(stream));
+}
+int ferror(FILE *stream) {
+    static int (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "ferror");
+    return real(map_stream(stream));
+}
+void clearerr(FILE *stream) {
+    static void (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "clearerr");
+    real(map_stream(stream));
+}
+int getc(FILE *stream) {
+    static int (*real)(FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "getc");
+    return real(map_stream(stream));
+}
+int ungetc(int c, FILE *stream) {
+    static int (*real)(int, FILE *);
+    if (!real) real = dlsym(RTLD_NEXT, "ungetc");
+    return real(c, map_stream(stream));
+}
+int setvbuf(FILE *stream, char *buf, int mode, size_t size) {
+    static int (*real)(FILE *, char *, int, size_t);
+    if (!real) real = dlsym(RTLD_NEXT, "setvbuf");
+    return real(map_stream(stream), buf, mode, size);
 }
 int feof(FILE *stream) {
     static int (*real)(FILE *);

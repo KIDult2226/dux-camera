@@ -1195,7 +1195,7 @@ fn rd_u64(data: &[u8], off: usize) -> Result<u64, String> {
 
 /// Clear Android bionic symbol-version references and skip static C++
 /// initializers in a private copy of a stock ELF64 library.
-fn patch_stock_elf(data: &mut [u8]) -> Result<(), String> {
+fn patch_stock_elf(data: &mut [u8], skip_init: bool) -> Result<(), String> {
     if data.len() < 0x40 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
         return Err("not ELF64 little-endian".into());
     }
@@ -1252,7 +1252,7 @@ fn patch_stock_elf(data: &mut [u8]) -> Result<(), String> {
                     if tag == 0 {
                         break;
                     }
-                    if tag == 27 {
+                    if tag == 27 && skip_init {
                         // DT_INIT_ARRAYSZ: skip bionic C++ static constructors.
                         data[p + 8..p + 16].fill(0);
                     }
@@ -1303,7 +1303,11 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
             .map(|d| d.join(name))
             .find(|p| p.is_file())
     };
-    let mut lib_names: Vec<&str> = vec!["libarcsoft_hdr_detection.so", "libmpbase.so"];
+    let mut lib_names: Vec<&str> = vec![
+        "libarcsoft_hdr_detection.so",
+        "libmpbase.so",
+        "libNvEffectSdkCore.so",
+    ];
     lib_names.extend(BST_LIBS.iter().copied());
     let mut lib_paths = Vec::new();
     let mut missing = Vec::new();
@@ -1356,7 +1360,12 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
     let mut files = Vec::new();
     for (name, src) in &lib_paths {
         let mut bytes = std::fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
-        patch_stock_elf(&mut bytes).map_err(|e| format!("{}: {e}", src.display()))?;
+        // Meishe's libc++ static constructors must run; skipping them breaks
+        // its locale/container initialization. Other stock libs still skip
+        // bionic-specific constructors.
+        let skip_init = name != "libNvEffectSdkCore.so";
+        patch_stock_elf(&mut bytes, skip_init)
+            .map_err(|e| format!("{}: {e}", src.display()))?;
         let out = libs.join(name);
         std::fs::write(&out, &bytes).map_err(|e| format!("write {}: {e}", out.display()))?;
         files.push(format!("libs/{name}"));
@@ -1374,6 +1383,10 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
         "BSTSWADParamList.cfg",
         "bst_filter_config.cfg",
         "face.xml",
+        "com_zui_camera.lic",
+        "ms_face106_v3.0.0.model",
+        "warm.mslut",
+        "zrDY.mslut",
     ] {
         let from = if assets_src.join(name).is_file() {
             assets_src.join(name)

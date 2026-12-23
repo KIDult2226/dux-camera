@@ -14,6 +14,10 @@ mod braun_client;
 mod braun_proto;
 #[path = "../beauty.rs"]
 mod beauty;
+#[path = "../nv12.rs"]
+mod nv12;
+#[path = "../meishe.rs"]
+mod meishe;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -287,6 +291,7 @@ struct Broker {
     cv: Condvar,
     config: Mutex<SystemBeauty>,
     config_path: PathBuf,
+    meishe: meishe::MeisheClient,
     next_client: AtomicU64,
     next_shot: AtomicU32,
 }
@@ -313,6 +318,14 @@ fn beauty_from_override(override_cfg: Option<BeautyConfig>, global: SystemBeauty
     match override_cfg {
         Some(cfg) => SystemBeauty::from_config(cfg),
         None => global,
+    }
+}
+
+static MEISHE_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_meishe_fallback(error: &str) {
+    if !MEISHE_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!("y900-camera-broker: stock Meishe beauty unavailable, using clean-room fallback: {error}");
     }
 }
 
@@ -344,6 +357,7 @@ impl Broker {
             cv: Condvar::new(),
             config: Mutex::new(config),
             config_path,
+            meishe: meishe::MeisheClient::new(),
             next_client: AtomicU64::new(1),
             next_shot: AtomicU32::new(1),
         });
@@ -674,6 +688,7 @@ impl Broker {
         };
         if close {
             let _ = self.hw.send(&Request::Close, &[]);
+            self.meishe.stop();
         }
     }
 
@@ -737,7 +752,17 @@ impl Broker {
             } else {
                 let bytes = if profile.active() {
                     let mut copy = (*raw).clone();
-                    profile.apply_bgra(&mut copy, width as usize, height as usize);
+                    if let Err(error) = self.meishe.process_bgra(
+                        &mut copy,
+                        width as usize,
+                        height as usize,
+                        profile.smooth,
+                        profile.whiten,
+                        profile.rosy,
+                    ) {
+                        log_meishe_fallback(&error);
+                        profile.apply_bgra(&mut copy, width as usize, height as usize);
+                    }
                     Arc::new(copy)
                 } else {
                     raw.clone()
@@ -817,12 +842,27 @@ impl Broker {
                 ..SystemBeauty::default()
             }
         };
-        let output = match profile.apply_jpeg(&bytes) {
-            Ok(output) => output,
-            Err(error) => {
-                client.send(&Reply::Failed(job.client_shot, error), &[]);
-                return;
+        let output = if profile.active() {
+            match self.meishe.process_jpeg(
+                &bytes,
+                profile.smooth,
+                profile.whiten,
+                profile.rosy,
+            ) {
+                Ok(output) => output,
+                Err(meishe_error) => {
+                    log_meishe_fallback(&meishe_error);
+                    match profile.apply_jpeg(&bytes) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            client.send(&Reply::Failed(job.client_shot, error), &[]);
+                            return;
+                        }
+                    }
+                }
             }
+        } else {
+            bytes
         };
         if let Err(error) = write_fd(job.client_fd.as_raw_fd(), &output) {
             client.send(&Reply::Failed(job.client_shot, error), &[]);

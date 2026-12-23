@@ -719,6 +719,184 @@ done:
     return result;
 }
 
+static void bgra_to_nv21_bt601(const unsigned char *bgra, int src_width,
+                               int src_height, unsigned char *nv21) {
+    int width = src_width & ~1;
+    int height = src_height & ~1;
+    size_t y_len = (size_t)width * (size_t)height;
+    unsigned char *y_plane = nv21;
+    unsigned char *vu_plane = nv21 + y_len;
+    size_t vu = 0;
+    for (int row = 0; row < height; row += 2) {
+        const unsigned char *r0 = bgra + (size_t)row * (size_t)src_width * 4;
+        const unsigned char *r1 = r0 + (size_t)src_width * 4;
+        for (int col = 0; col < width; col += 2) {
+            const unsigned char *p00 = r0 + (size_t)col * 4;
+            const unsigned char *p01 = p00 + 4;
+            const unsigned char *p10 = r1 + (size_t)col * 4;
+            const unsigned char *p11 = p10 + 4;
+            int b00 = p00[0], g00 = p00[1], r00 = p00[2];
+            int b01 = p01[0], g01 = p01[1], r01 = p01[2];
+            int b10 = p10[0], g10 = p10[1], r10 = p10[2];
+            int b11 = p11[0], g11 = p11[1], r11 = p11[2];
+            size_t y = (size_t)row * (size_t)width + (size_t)col;
+            y_plane[y] = (unsigned char)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+            y_plane[y + 1] = (unsigned char)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+            y_plane[y + (size_t)width] =
+                (unsigned char)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+            y_plane[y + (size_t)width + 1] =
+                (unsigned char)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            int r = (r00 + r01 + r10 + r11 + 2) >> 2;
+            int g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int b = (b00 + b01 + b10 + b11 + 2) >> 2;
+            int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            /* NV21 order is V then U. */
+            vu_plane[vu++] = (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            vu_plane[vu++] = (unsigned char)(u < 0 ? 0 : (u > 255 ? 255 : u));
+        }
+    }
+}
+
+static void nv21_to_bgra_bt601(const unsigned char *nv21, int width, int height,
+                               unsigned char *bgra) {
+    const unsigned char *y_plane = nv21;
+    const unsigned char *vu_plane = nv21 + (size_t)width * (size_t)height;
+    int vu_stride = width;
+    for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+            int y = (int)y_plane[(size_t)row * (size_t)width + (size_t)col] - 16;
+            int v = (int)vu_plane[(size_t)(row / 2) * (size_t)vu_stride +
+                                  (size_t)(col & ~1)] - 128;
+            int u = (int)vu_plane[(size_t)(row / 2) * (size_t)vu_stride +
+                                  (size_t)(col & ~1) + 1] - 128;
+            int c = y * 298;
+            int r = (c + 409 * v + 128) >> 8;
+            int g = (c - 100 * u - 208 * v + 128) >> 8;
+            int b = (c + 516 * u + 128) >> 8;
+            unsigned char *px = bgra + ((size_t)row * (size_t)width + (size_t)col) * 4;
+            px[0] = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b));
+            px[1] = (unsigned char)(g < 0 ? 0 : (g > 255 ? 255 : g));
+            px[2] = (unsigned char)(r < 0 ? 0 : (r > 255 ? 255 : r));
+            px[3] = 255;
+        }
+    }
+}
+
+int dx_jpeg_to_nv21_file(const char *src_path, const char *dst_path,
+                         int *out_width, int *out_height, char *err,
+                         size_t err_len) {
+    if (!src_path || !dst_path || !out_width || !out_height) {
+        set_err(err, err_len, "jpeg to nv21", "null argument");
+        return -1;
+    }
+    unsigned char *jpg = NULL;
+    size_t jpg_len = 0;
+    if (read_whole_file(src_path, &jpg, &jpg_len, err, err_len) != 0)
+        return -1;
+    int result = -1;
+    tjhandle dec = tjInitDecompress();
+    unsigned char *bgra = NULL;
+    unsigned char *nv21 = NULL;
+    if (!dec) {
+        set_err(err, err_len, "turbojpeg init", tjGetErrorStr());
+        goto done;
+    }
+    int width = 0, height = 0, subsamp = 0, colorspace = 0;
+    if (tjDecompressHeader3(dec, jpg, (unsigned long)jpg_len, &width, &height,
+                            &subsamp, &colorspace) != 0) {
+        set_err(err, err_len, "jpeg header", tjGetErrorStr2(dec));
+        goto done;
+    }
+    if (width < 2 || height < 2 || (long long)width * height > 100000000LL) {
+        set_err(err, err_len, "jpeg dimensions", "invalid");
+        goto done;
+    }
+    bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
+    if (!bgra) {
+        set_err(err, err_len, "jpeg buffer", "out of memory");
+        goto done;
+    }
+    if (tjDecompress2(dec, jpg, (unsigned long)jpg_len, bgra, width, width * 4,
+                      height, TJPF_BGRA, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "jpeg decode", tjGetErrorStr2(dec));
+        goto done;
+    }
+    int even_width = width & ~1;
+    int even_height = height & ~1;
+    size_t nv21_len = (size_t)even_width * (size_t)even_height * 3 / 2;
+    nv21 = (unsigned char *)malloc(nv21_len);
+    if (!nv21) {
+        set_err(err, err_len, "nv21 buffer", "out of memory");
+        goto done;
+    }
+    bgra_to_nv21_bt601(bgra, width, height, nv21);
+    if (write_atomic_file(dst_path, nv21, nv21_len, err, err_len) != 0)
+        goto done;
+    *out_width = even_width;
+    *out_height = even_height;
+    result = 0;
+done:
+    if (nv21) free(nv21);
+    if (bgra) tjFree(bgra);
+    if (dec) tjDestroy(dec);
+    free(jpg);
+    return result;
+}
+
+int dx_nv21_to_jpeg_file(const char *src_path, int width, int height,
+                         const char *dst_path, int quality, char *err,
+                         size_t err_len) {
+    if (!src_path || !dst_path || width < 2 || height < 2) {
+        set_err(err, err_len, "nv21 to jpeg", "invalid argument");
+        return -1;
+    }
+    width &= ~1;
+    height &= ~1;
+    unsigned char *nv21 = NULL;
+    size_t nv21_len = 0;
+    if (read_whole_file(src_path, &nv21, &nv21_len, err, err_len) != 0)
+        return -1;
+    size_t need = (size_t)width * (size_t)height * 3 / 2;
+    if (nv21_len < need) {
+        free(nv21);
+        set_err(err, err_len, "nv21 size", "truncated");
+        return -1;
+    }
+    unsigned char *bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
+    if (!bgra) {
+        free(nv21);
+        set_err(err, err_len, "jpeg buffer", "out of memory");
+        return -1;
+    }
+    nv21_to_bgra_bt601(nv21, width, height, bgra);
+    tjhandle enc = tjInitCompress();
+    if (!enc) {
+        tjFree(bgra);
+        free(nv21);
+        set_err(err, err_len, "turbojpeg compress init", tjGetErrorStr());
+        return -1;
+    }
+    unsigned char *out = NULL;
+    unsigned long out_size = 0;
+    int result = -1;
+    int q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
+    if (tjCompress2(enc, bgra, width, width * 4, height, TJPF_BGRA, &out,
+                    &out_size, TJSAMP_420, q, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "jpeg encode", tjGetErrorStr2(enc));
+        goto done;
+    }
+    if (write_atomic_file(dst_path, out, (size_t)out_size, err, err_len) != 0)
+        goto done;
+    result = 0;
+done:
+    if (out) tjFree(out);
+    tjDestroy(enc);
+    tjFree(bgra);
+    free(nv21);
+    return result;
+}
+
 int dx_beauty_jpeg_file(const char *path, float smooth, float whiten, float rosy,
                         float warmth, float saturation, int mode, char *err,
                         size_t err_len) {

@@ -15,6 +15,8 @@ StateDirectory=y900-camera
 Environment=Y900_BROKER_BUS_NAME=org.braun
 Environment=Y900_BROKER_HW_BUS=org.braun.hw
 Environment=Y900_CAMERA_CONFIG=/var/lib/y900-camera/config.json
+Environment=DUXCAMERA_STOCK_DIR=/home/kidult226/.local/share/dux-camera/stock
+Environment=DUXCAMERA_MEISHE_HOME=/var/lib/y900-camera/meishe
 Restart=on-failure
 RestartSec=1
 NoNewPrivileges=yes
