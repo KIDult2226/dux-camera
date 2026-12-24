@@ -25,13 +25,13 @@ Singleton {
     property bool mirrorFront: true
     property string videoCodec: "h264"
     property bool recordAudio: true
-    property bool beautyEnabled: true
+    property bool beautyEnabled: false
     property int beautySmooth: 45
     property int beautyWhiten: 30
     property int beautyRosy: 25
     property string beautyFilter: "natural"
     property int stockFilter: -1
-    property bool stockBokeh: true
+    property bool stockBokeh: false
     property bool autoSaveGallery: true
     property bool focusSound: false
 
@@ -43,6 +43,11 @@ Singleton {
             const data = settingsStore.objectFrom(text);
             if (!data)
                 return;
+            // Schema 1 shipped with preview beauty/denoise/bokeh enabled by
+            // default, which stacked CPU blur on Braun's GPU ISP. Migrate
+            // those legacy files to the GPU-only preview defaults while
+            // keeping slider values for explicit re-enabling.
+            const legacy = typeof data.settingsVersion !== "number";
             if (typeof data.reduceMotion === "boolean")
                 root.reduceMotion = data.reduceMotion;
             if (typeof data.springBounce === "number")
@@ -59,7 +64,7 @@ Singleton {
                 root.videoCodec = data.videoCodec;
             if (typeof data.recordAudio === "boolean")
                 root.recordAudio = data.recordAudio;
-            if (typeof data.beautyEnabled === "boolean")
+            if (typeof data.beautyEnabled === "boolean" && !legacy)
                 root.beautyEnabled = data.beautyEnabled;
             if (typeof data.beautySmooth === "number")
                 root.beautySmooth = Math.max(0, Math.min(100, data.beautySmooth));
@@ -71,7 +76,7 @@ Singleton {
                 root.beautyFilter = data.beautyFilter;
             if (typeof data.stockFilter === "number")
                 root.stockFilter = Math.max(-1, Math.min(7, Math.round(data.stockFilter)));
-            if (typeof data.stockBokeh === "boolean")
+            if (typeof data.stockBokeh === "boolean" && !legacy)
                 root.stockBokeh = data.stockBokeh;
             if (typeof data.autoSaveGallery === "boolean")
                 root.autoSaveGallery = data.autoSaveGallery;
@@ -79,6 +84,7 @@ Singleton {
                 root.focusSound = data.focusSound;
         }
         serialize: () => JSON.stringify({
+            "settingsVersion": 2,
             "reduceMotion": root.reduceMotion,
             "springBounce": root.springBounce,
             "themeMode": root.themeMode,
@@ -115,7 +121,7 @@ Singleton {
                 return false;
             if (key === "reduceMotion" && root.reduceMotion !== false)
                 return false;
-            if (key === "beautyEnabled" && root.beautyEnabled !== true)
+            if (key === "beautyEnabled" && root.beautyEnabled !== false)
                 return false;
             if (key === "beautySmooth" && root.beautySmooth !== 45)
                 return false;
@@ -127,7 +133,7 @@ Singleton {
                 return false;
             if (key === "stockFilter" && root.stockFilter !== -1)
                 return false;
-            if (key === "stockBokeh" && root.stockBokeh !== true)
+            if (key === "stockBokeh" && root.stockBokeh !== false)
                 return false;
             if (key === "showGrid" && root.showGrid !== false)
                 return false;
@@ -153,7 +159,7 @@ Singleton {
                 root.reduceMotion = false;
                 break;
             case "beautyEnabled":
-                root.beautyEnabled = true;
+                root.beautyEnabled = false;
                 break;
             case "beautySmooth":
                 root.beautySmooth = 45;
@@ -171,7 +177,7 @@ Singleton {
                 root.stockFilter = -1;
                 break;
             case "stockBokeh":
-                root.stockBokeh = true;
+                root.stockBokeh = false;
                 break;
             case "showGrid":
                 root.showGrid = false;

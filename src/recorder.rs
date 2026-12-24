@@ -294,7 +294,8 @@ fn worker(
                 }
                 let frame_start = *video_start.get_or_insert_with(Instant::now);
                 if encoder.is_none() {
-                    let (even_w, even_h, _) = bgra_to_nv12(&bgra, width, height);
+                    let even_w = width & !1;
+                    let even_h = height & !1;
                     if even_w < 128 || even_h < 128 {
                         error = Some(format!(
                             "preview size {width}x{height} is too small for hardware encode"
@@ -372,7 +373,7 @@ fn worker(
                     continue;
                 }
                 encoded_total += 1;
-                last_nv12 = Some(nv12.clone());
+                last_nv12 = Some(nv12);
                 frames += 1;
             }
         }

@@ -18,7 +18,7 @@ Item {
             return Camera.previewWidth / Camera.previewHeight;
         return 4.0 / 3.0;
     }
-    property bool cover: true
+    property bool cover: false
     clip: true
     visible: Camera.framePath !== ""
 
@@ -58,7 +58,7 @@ Item {
                 id: preview
                 anchors.fill: parent
                 shmPath: Camera.framePath
-                frameSeq: Camera.frameSeq
+                active: Camera.streaming && Camera.framePath !== ""
             }
         }
 

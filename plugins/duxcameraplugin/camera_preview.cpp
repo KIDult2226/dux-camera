@@ -1,11 +1,11 @@
 #include "camera_preview.h"
 
 #include <QByteArray>
-#include <QImage>
 #include <QMutexLocker>
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
+#include <QtQuick/private/qsgplaintexture_p.h>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -31,6 +31,10 @@ quint32 loadU32(const unsigned char *p) {
 
 CameraPreview::CameraPreview(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
+    m_timer = new QTimer(this);
+    m_timer->setTimerType(Qt::PreciseTimer);
+    m_timer->setInterval(8);
+    connect(m_timer, &QTimer::timeout, this, &CameraPreview::pollFrame);
 }
 
 CameraPreview::~CameraPreview() {
@@ -44,7 +48,9 @@ void CameraPreview::setShmPath(const QString &path) {
     {
         QMutexLocker locker(&m_mutex);
         m_path = path;
+        m_frameSeq = 0;
         m_uploadedSeq = 0;
+        m_lastSeenSeq = 0;
         closeMappingLocked();
     }
     emit shmPathChanged();
@@ -58,8 +64,20 @@ void CameraPreview::setFrameSeq(quint64 seq) {
             return;
         m_frameSeq = seq;
     }
-    update();
     emit frameSeqChanged();
+}
+
+void CameraPreview::setActive(bool active) {
+    if (m_active == active)
+        return;
+    m_active = active;
+    if (m_active) {
+        m_timer->start();
+        update();
+    } else {
+        m_timer->stop();
+    }
+    emit activeChanged();
 }
 
 bool CameraPreview::openMappingLocked() {
@@ -93,7 +111,7 @@ void CameraPreview::closeMappingLocked() {
     m_mappingSize = 0;
 }
 
-quint64 CameraPreview::readFrameLocked() {
+quint64 CameraPreview::readFrameIntoLocked() {
     if (!openMappingLocked())
         return 0;
     const unsigned char *base = m_mapping;
@@ -113,21 +131,41 @@ quint64 CameraPreview::readFrameLocked() {
         if (stride != width * 4 ||
             need + static_cast<quint64>(kHeaderSize) > static_cast<quint64>(m_mappingSize))
             return 0;
-        const int iw = static_cast<int>(width);
-        const int ih = static_cast<int>(height);
-        if (m_frame.width() != iw || m_frame.height() != ih
-            || m_frame.format() != QImage::Format_ARGB32) {
-            m_frame = QImage(iw, ih, QImage::Format_ARGB32);
-        }
-        std::memcpy(m_frame.bits(), base + kHeaderSize, static_cast<size_t>(need));
+        if (m_buffer.size() < need)
+            m_buffer.resize(static_cast<size_t>(need));
+        std::memcpy(m_buffer.data(), base + kHeaderSize, static_cast<size_t>(need));
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const quint64 seq2 = __atomic_load_n(
             reinterpret_cast<const quint64 *>(base + 8), __ATOMIC_ACQUIRE);
         if (seq1 != seq2)
             continue;
+        m_width = static_cast<int>(width);
+        m_height = static_cast<int>(height);
         return seq1;
     }
     return 0;
+}
+
+void CameraPreview::pollFrame() {
+    if (!m_active || !isVisible())
+        return;
+    bool changed = false;
+    {
+        QMutexLocker locker(&m_mutex);
+        if (!openMappingLocked())
+            return;
+        const unsigned char *base = m_mapping;
+        if (loadU64(base) != kMagic)
+            return;
+        const quint64 seq = __atomic_load_n(
+            reinterpret_cast<const quint64 *>(base + 8), __ATOMIC_ACQUIRE);
+        if (seq == 0 || (seq & 1) || seq == m_lastSeenSeq)
+            return;
+        m_lastSeenSeq = seq;
+        changed = true;
+    }
+    if (changed)
+        update();
 }
 
 QSGNode *CameraPreview::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
@@ -137,33 +175,39 @@ QSGNode *CameraPreview::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         node->setFiltering(QSGTexture::Linear);
         node->setOwnsTexture(true);
     }
-    quint64 seq = 0;
+    QSGPlainTexture *texture = static_cast<QSGPlainTexture *>(node->texture());
+    if (!texture) {
+        texture = new QSGPlainTexture();
+        texture->setFiltering(QSGTexture::Linear);
+        texture->setOwnsTexture(true);
+        texture->setHasAlphaChannel(false);
+        node->setTexture(texture);
+    }
+    bool uploaded = false;
     {
         QMutexLocker locker(&m_mutex);
-        // Reuse one QImage for the SHM copy and skip redundant uploads when
-        // only geometry changed; avoids per-frame heap churn and texture
-        // allocations while the preview runs.
-        if (node->texture() && m_uploadedSeq != 0 && m_uploadedSeq == m_frameSeq) {
-            node->setRect(boundingRect());
-            return node;
+        quint64 currentSeq = 0;
+        if (m_mapping && loadU64(m_mapping) == kMagic) {
+            currentSeq = __atomic_load_n(
+                reinterpret_cast<const quint64 *>(m_mapping + 8), __ATOMIC_ACQUIRE);
         }
-        seq = readFrameLocked();
-        if (seq == 0)
-            return node;
-        m_uploadedSeq = seq;
-    }
-    if (window()) {
-        QSGTexture *texture =
-            window()->createTextureFromImage(m_frame, QQuickWindow::TextureIsOpaque);
-        if (texture) {
-            node->setTexture(texture);
-            node->setOwnsTexture(true);
-            node->setRect(boundingRect());
-            node->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
-        } else {
-            QMutexLocker locker(&m_mutex);
-            m_uploadedSeq = 0;
+        if (!(currentSeq != 0 && !(currentSeq & 1) && currentSeq == m_uploadedSeq)) {
+            const quint64 seq = readFrameIntoLocked();
+            if (seq != 0 && m_width > 0 && m_height > 0) {
+                // Format_RGB32 is BGRA8 on little endian, which QSGPlainTexture
+                // uploads directly into one persistent QRhiTexture without a
+                // per-frame texture allocation or format conversion.
+                QImage image(m_buffer.data(), m_width, m_height, m_width * 4,
+                             QImage::Format_RGB32);
+                texture->setImage(image);
+                m_uploadedSeq = seq;
+                m_frameSeq = seq;
+                uploaded = true;
+            }
         }
     }
+    node->setRect(boundingRect());
+    if (uploaded)
+        node->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
     return node;
 }

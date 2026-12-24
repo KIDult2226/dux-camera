@@ -275,12 +275,24 @@ struct Client {
     fd: OwnedFd,
     write_lock: Mutex<()>,
     inner: Mutex<ClientInner>,
+    /// Dux sends Request::Configure before Open and understands the Focused
+    /// reply (kind 8); Droidloom's minimal Braun decoder does not, and
+    /// treats an unknown reply as the end of the receive wait.
+    expects_focus_reply: AtomicBool,
 }
 
 impl Client {
     fn send(&self, reply: &Reply, fds: &[RawFd]) -> bool {
         let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
         braun_proto::send(self.fd.as_raw_fd(), &reply.encode(), fds).is_ok()
+    }
+
+    /// Non-blocking frame delivery: a client whose socket is full misses
+    /// this frame instead of stalling the shared hardware reader.
+    fn try_send(&self, reply: &Reply) -> bool {
+        let bytes = reply.encode();
+        let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        braun_proto::try_send(self.fd.as_raw_fd(), &bytes).is_ok()
     }
 }
 
@@ -418,6 +430,7 @@ impl Broker {
     }
 
     fn hardware_reader(self: Arc<Self>) {
+        let mut raw_scratch = Vec::new();
         loop {
             let (bytes, fds) = match braun_proto::recv(self.hw.fd.as_raw_fd(), true) {
                 Ok(Some(pair)) => pair,
@@ -444,7 +457,7 @@ impl Broker {
                     width,
                     height,
                     sequence,
-                } => self.on_frame(slot, width, height, sequence),
+                } => self.on_frame(slot, width, height, sequence, &mut raw_scratch),
                 Reply::Captured(shot) => self.on_captured(shot),
                 Reply::Saved(shot) => self.on_saved(shot),
                 Reply::Failed(shot, error) => self.on_failed(shot, &error),
@@ -692,8 +705,15 @@ impl Broker {
         }
     }
 
-    fn on_frame(&self, slot: u32, width: u32, height: u32, sequence: u64) {
-        let (raw, front, stream_id) = {
+    fn on_frame(
+        &self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        sequence: u64,
+        raw_scratch: &mut Vec<u8>,
+    ) {
+        let (front, stream_id) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(stream) = guard.stream.as_ref() else {
                 drop(guard);
@@ -712,7 +732,9 @@ impl Broker {
                 let _ = self.hw.send(&Request::Release(slot), &[]);
                 return;
             };
-            (bytes.to_vec(), stream.front, stream.id.clone())
+            raw_scratch.resize(length, 0);
+            raw_scratch.copy_from_slice(bytes);
+            (stream.front, stream.id.clone())
         };
         let _ = self.hw.send(&Request::Release(slot), &[]);
         let clients: Vec<Arc<Client>> = {
@@ -733,7 +755,6 @@ impl Broker {
         let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
         let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
             HashMap::new();
-        let raw = Arc::new(raw);
         for client in clients {
             let profile = {
                 let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -746,12 +767,12 @@ impl Broker {
                     }
                 }
             };
-            let key = profile.key();
-            let processed = if let Some(existing) = variants.get(&key) {
-                existing.clone()
-            } else {
-                let bytes = if profile.active() {
-                    let mut copy = (*raw).clone();
+            let processed: Option<Arc<Vec<u8>>> = if profile.active() {
+                let key = profile.key();
+                let bytes = if let Some(existing) = variants.get(&key) {
+                    existing.clone()
+                } else {
+                    let mut copy = raw_scratch.clone();
                     if let Err(error) = self.meishe.process_bgra(
                         &mut copy,
                         width as usize,
@@ -763,14 +784,19 @@ impl Broker {
                         log_meishe_fallback(&error);
                         profile.apply_bgra(&mut copy, width as usize, height as usize);
                     }
-                    Arc::new(copy)
-                } else {
-                    raw.clone()
+                    let bytes = Arc::new(copy);
+                    variants.insert(key, bytes.clone());
+                    bytes
                 };
-                variants.insert(key, bytes.clone());
-                bytes
+                Some(bytes)
+            } else {
+                None
             };
-            let frame_reply = {
+            let data: &[u8] = processed
+                .as_deref()
+                .map(|bytes| bytes.as_slice())
+                .unwrap_or(raw_scratch.as_slice());
+            let Some(slot_index) = ({
                 let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(slots) = inner.slots.as_mut() else {
                     continue;
@@ -780,17 +806,31 @@ impl Broker {
                 };
                 slots.busy[slot_index] = true;
                 let offset = slot_index * slots.slot_bytes;
-                if !slots.shared.write(offset, processed.as_slice()) {
-                    continue;
+                if !slots.shared.write(offset, data) {
+                    slots.busy[slot_index] = false;
+                    None
+                } else {
+                    Some(slot_index)
                 }
-                Reply::Frame {
-                    slot: slot_index as u32,
-                    width,
-                    height,
-                    sequence,
-                }
+            }) else {
+                continue;
             };
-            let _ = client.send(&frame_reply, &[]);
+            let frame_reply = Reply::Frame {
+                slot: slot_index as u32,
+                width,
+                height,
+                sequence,
+            };
+            if !client.try_send(&frame_reply) {
+                // The client's socket is full; release the slot so a later
+                // frame can reuse it instead of stalling the hardware reader.
+                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(slots) = inner.slots.as_mut() {
+                    if let Some(busy) = slots.busy.get_mut(slot_index) {
+                        *busy = false;
+                    }
+                }
+            }
         }
     }
 
@@ -808,7 +848,7 @@ impl Broker {
         }
     }
 
-    fn on_saved(&self, shot: u32) {
+    fn on_saved(self: &Arc<Self>, shot: u32) {
         let job = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.photos.remove(&shot)
@@ -819,26 +859,34 @@ impl Broker {
         let Some(client) = job.client.upgrade() else {
             return;
         };
-        let mut bytes = Vec::new();
-        {
-            let file = File::from(job.hw_fd);
-            let mut file = file;
-            if let Err(error) = file.seek(SeekFrom::Start(0)) {
-                client.send(&Reply::Failed(job.client_shot, format!("seek photo: {error}")), &[]);
+        // Photo write-out and optional Meishe processing can take hundreds
+        // of milliseconds; keep the hardware reader thread free for preview.
+        let broker = self.clone();
+        let _ = thread::Builder::new()
+            .name("broker-photo-save".into())
+            .spawn(move || broker.finish_saved(job, client));
+    }
+
+    fn finish_saved(&self, job: PhotoJob, client: Arc<Client>) {
+        let PhotoJob {
+            client_shot,
+            client_fd,
+            hw_fd,
+            front,
+            ..
+        } = job;
+        let bytes = match read_photo_jpeg(File::from(hw_fd)) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                client.send(
+                    &Reply::Failed(client_shot, format!("read photo: {error}")),
+                    &[],
+                );
                 return;
             }
-            if let Err(error) = file.read_to_end(&mut bytes) {
-                client.send(&Reply::Failed(job.client_shot, format!("read photo: {error}")), &[]);
-                return;
-            }
-        }
-        // Braun's hardware photo memfd is a fixed-size slot; trim trailing
-        // padding after the last JPEG EOI before handing it to clients.
-        if let Some(pos) = bytes.windows(2).rposition(|w| w == [0xff, 0xd9]) {
-            bytes.truncate(pos + 2);
-        }
+        };
         let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
-        let profile = if job.front {
+        let profile = if front {
             let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
             beauty_from_override(inner.beauty, global)
         } else {
@@ -848,19 +896,17 @@ impl Broker {
             }
         };
         let output = if profile.active() {
-            match self.meishe.process_jpeg(
-                &bytes,
-                profile.smooth,
-                profile.whiten,
-                profile.rosy,
-            ) {
+            match self
+                .meishe
+                .process_jpeg(&bytes, profile.smooth, profile.whiten, profile.rosy)
+            {
                 Ok(output) => output,
                 Err(meishe_error) => {
                     log_meishe_fallback(&meishe_error);
                     match profile.apply_jpeg(&bytes) {
                         Ok(output) => output,
                         Err(error) => {
-                            client.send(&Reply::Failed(job.client_shot, error), &[]);
+                            client.send(&Reply::Failed(client_shot, error), &[]);
                             return;
                         }
                     }
@@ -869,11 +915,11 @@ impl Broker {
         } else {
             bytes
         };
-        if let Err(error) = write_fd(job.client_fd.as_raw_fd(), &output) {
-            client.send(&Reply::Failed(job.client_shot, error), &[]);
+        if let Err(error) = write_fd(client_fd.as_raw_fd(), &output) {
+            client.send(&Reply::Failed(client_shot, error), &[]);
             return;
         }
-        client.send(&Reply::Saved(job.client_shot), &[]);
+        client.send(&Reply::Saved(client_shot), &[]);
     }
 
     fn on_failed(&self, shot: u32, error: &str) {
@@ -926,6 +972,7 @@ impl Broker {
                         slots: None,
                         beauty: None,
                     }),
+                    expects_focus_reply: AtomicBool::new(false),
                 });
                 broker.handle_client(client);
             });
@@ -1121,11 +1168,11 @@ impl Broker {
                         rows = axis_samples(out_h, top, seen_y, src_h);
                     }
                     let length = fw * fh * 4;
-                    let pixel_bytes = if length <= *slot_bytes {
+                    let converted = if length <= *slot_bytes {
                         mapping
                             .read(slot as usize * slot_bytes, length)
-                            .map(|frame| {
-                                bgra_to_yuy2_center_crop(
+                            .is_some_and(|frame| {
+                                bgra_to_yuy2_into(
                                     frame,
                                     src_w,
                                     src_h,
@@ -1133,18 +1180,19 @@ impl Broker {
                                     out_h,
                                     &cols,
                                     &rows,
-                                )
+                                    &mut out_frame,
+                                );
+                                true
                             })
                     } else {
-                        None
+                        false
                     };
                     let _ = braun_proto::send(
                         session_fd,
                         &Request::Release(slot).encode(),
                         &[],
                     );
-                    if let Some(frame) = pixel_bytes {
-                        out_frame.copy_from_slice(&frame);
+                    if converted {
                         let rc = unsafe {
                             dx_v4l2_writer_write(
                                 v4l2_fd,
@@ -1211,7 +1259,10 @@ impl Broker {
                 Request::Focus(x, y) => {
                     {
                         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.focus_client = Some(client.id);
+                        guard.focus_client = client
+                            .expects_focus_reply
+                            .load(Ordering::Relaxed)
+                            .then_some(client.id);
                     }
                     let _ = self.hw.send(&Request::Focus(x, y), &[]);
                 }
@@ -1269,6 +1320,7 @@ impl Broker {
                     let _ = self.hw.send(&Request::Controls(controls), &[]);
                 }
                 Request::Configure(beauty) => {
+                    client.expects_focus_reply.store(true, Ordering::Relaxed);
                     let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
                     inner.beauty = Some(beauty);
                 }
@@ -1276,6 +1328,35 @@ impl Broker {
         }
         self.cleanup_client(&client);
     }
+}
+
+/// Reads Braun's photo memfd only until the JPEG EOI marker. The memfd is a
+/// fixed 32 MiB slot; most of it is zero padding after the JPEG.
+fn read_photo_jpeg(mut file: File) -> std::io::Result<Vec<u8>> {
+    // The fd passed to hardware shares its open file description, so its
+    // offset is wherever Braun finished writing. Always start at the JPEG
+    // header instead of the zero padding after it.
+    file.seek(SeekFrom::Start(0))?;
+    let mut out = Vec::with_capacity(4 * 1024 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut scan_from = 0usize;
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read]);
+        let start = scan_from.saturating_sub(1);
+        if let Some(pos) = out[start..].windows(2).rposition(|window| window == [0xff, 0xd9]) {
+            out.truncate(start + pos + 2);
+            break;
+        }
+        scan_from = out.len();
+        if out.len() >= 32 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn write_fd(fd: RawFd, data: &[u8]) -> Result<(), String> {
@@ -1333,7 +1414,7 @@ fn axis_samples(out_len: usize, src_start: usize, src_len: usize, limit: usize) 
         .collect()
 }
 
-fn bgra_to_yuy2_center_crop(
+fn bgra_to_yuy2_into(
     bgra: &[u8],
     sw: usize,
     sh: usize,
@@ -1341,49 +1422,80 @@ fn bgra_to_yuy2_center_crop(
     dh: usize,
     cols: &[(usize, u32)],
     rows: &[(usize, u32)],
-) -> Vec<u8> {
-    let mut out = vec![0u8; dw * dh * 2];
+    out: &mut [u8],
+) {
+    let need = dw * dh * 2;
+    if out.len() < need {
+        return;
+    }
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || bgra.len() < sw * sh * 4 {
-        return out;
+        out[..need].fill(0);
+        return;
     }
-    let sample = |x: usize, y: usize| -> (i32, i32, i32) {
-        let (x0, wx) = cols[x];
-        let (y0, wy) = rows[y];
-        let x1 = (x0 + 1).min(sw - 1);
-        let y1 = (y0 + 1).min(sh - 1);
-        let i00 = (y0 * sw + x0) * 4;
-        let i10 = (y0 * sw + x1) * 4;
-        let i01 = (y1 * sw + x0) * 4;
-        let i11 = (y1 * sw + x1) * 4;
-        let mut rgb = [0i32; 3];
-        for ch in 0..3 {
-            let idx = 2 - ch; // BGRA: blue first
-            let top = bgra[i00 + idx] as i32 * (256 - wx as i32) + bgra[i10 + idx] as i32 * wx as i32;
-            let bottom = bgra[i01 + idx] as i32 * (256 - wx as i32) + bgra[i11 + idx] as i32 * wx as i32;
-            rgb[ch] = (top * (256 - wy as i32) + bottom * wy as i32 + (1 << 15)) >> 16;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, 4)
+        .min(dh.max(1));
+    let chunk = dh.div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for (index, out_chunk) in out[..need].chunks_mut(chunk * dw * 2).enumerate() {
+            let y0 = index * chunk;
+            scope.spawn(move || {
+                let sample = |x: usize, y: usize| -> (i32, i32, i32) {
+                    let (x0, wx) = cols[x];
+                    let (y0, wy) = rows[y];
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let y1 = (y0 + 1).min(sh - 1);
+                    let i00 = (y0 * sw + x0) * 4;
+                    let i10 = (y0 * sw + x1) * 4;
+                    let i01 = (y1 * sw + x0) * 4;
+                    let i11 = (y1 * sw + x1) * 4;
+                    let mut rgb = [0i32; 3];
+                    for (ch, channel) in rgb.iter_mut().enumerate() {
+                        let idx = 2 - ch; // BGRA: blue first
+                        let top = bgra[i00 + idx] as i32 * (256 - wx as i32)
+                            + bgra[i10 + idx] as i32 * wx as i32;
+                        let bottom = bgra[i01 + idx] as i32 * (256 - wx as i32)
+                            + bgra[i11 + idx] as i32 * wx as i32;
+                        *channel =
+                            (top * (256 - wy as i32) + bottom * wy as i32 + (1 << 15)) >> 16;
+                    }
+                    (rgb[0], rgb[1], rgb[2])
+                };
+                for (local_y, row) in out_chunk.chunks_mut(dw * 2).enumerate() {
+                    let y = y0 + local_y;
+                    for x in (0..dw).step_by(2) {
+                        let (r0, g0, b0) = sample(x, y);
+                        if x + 1 >= dw {
+                            let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8)
+                                .clamp(0, 255) as u8;
+                            let at = x * 2;
+                            row[at] = y0;
+                            row[at + 1] = 128;
+                            continue;
+                        }
+                        let (r1, g1, b1) = sample(x + 1, y);
+                        let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8)
+                            .clamp(0, 255) as u8;
+                        let y1 = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8)
+                            .clamp(0, 255) as u8;
+                        let r = (r0 + r1) / 2;
+                        let g = (g0 + g1) / 2;
+                        let b = (b0 + b1) / 2;
+                        let u = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128)
+                            .clamp(0, 255) as u8;
+                        let v = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128)
+                            .clamp(0, 255) as u8;
+                        let at = x * 2;
+                        row[at] = y0;
+                        row[at + 1] = u;
+                        row[at + 2] = y1;
+                        row[at + 3] = v;
+                    }
+                }
+            });
         }
-        (rgb[0], rgb[1], rgb[2])
-    };
-    for y in 0..dh {
-        let row = &mut out[y * dw * 2..(y + 1) * dw * 2];
-        for x in (0..dw).step_by(2) {
-            let (r0, g0, b0) = sample(x, y);
-            let (r1, g1, b1) = if x + 1 < dw { sample(x + 1, y) } else { (r0, g0, b0) };
-            let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8).clamp(0, 255) as u8;
-            let y1 = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8).clamp(0, 255) as u8;
-            let r = (r0 + r1) / 2;
-            let g = (g0 + g1) / 2;
-            let b = (b0 + b1) / 2;
-            let u = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            let v = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-            let at = x * 2;
-            row[at] = y0;
-            row[at + 1] = u;
-            row[at + 2] = y1;
-            row[at + 3] = v;
-        }
-    }
-    out
+    });
 }
 
 fn owned(value: impl Into<Value<'static>>) -> OwnedValue {

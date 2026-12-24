@@ -75,6 +75,102 @@ struct OpenedInfo {
     ring: String,
 }
 
+/// Latest copied frame waiting for the optional preview-effect worker. At
+/// most one job is kept: a newer frame replaces an older unprocessed one so
+/// enabling beauty/bokeh can never build a latency backlog.
+struct PendingFrame {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+type EffectQueue = Arc<(Mutex<Option<PendingFrame>>, std::sync::Condvar)>;
+
+fn mark_preview_ready(
+    preview: &Mutex<PreviewState>,
+    subscribers: &Subscribers,
+    ring: &FrameRing,
+    width: u32,
+    height: u32,
+    sequence: u64,
+) {
+    let changed = {
+        let mut state = preview.lock().unwrap_or_else(|p| p.into_inner());
+        let changed = !state.ready || state.width != width || state.height != height;
+        state.width = width;
+        state.height = height;
+        state.ready = true;
+        changed
+    };
+    if changed {
+        emit_to(
+            subscribers,
+            "preview.frame",
+            json!({
+                "sequence": sequence,
+                "width": width,
+                "height": height,
+                "path": ring.path(),
+            }),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_effect_frame(
+    job: PendingFrame,
+    ring: &FrameRing,
+    preview: &Mutex<PreviewState>,
+    subscribers: &Subscribers,
+    effects: &Mutex<LiveEffects>,
+    recorder: &Mutex<Option<Recorder>>,
+    front: bool,
+    mirror_front: &AtomicBool,
+    live_stock: &mut LiveStockProcessor,
+    stop: &AtomicBool,
+) {
+    let effects_snapshot = effects.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let unmirror = front && !mirror_front.load(Ordering::Relaxed);
+    let mut processed = job.bgra;
+    if unmirror {
+        flip_bgra_horizontal(&mut processed, job.width as usize, job.height as usize);
+    }
+    if effects_snapshot.active() {
+        let _ = live_stock.apply_bgra(
+            job.width as usize,
+            job.height as usize,
+            &mut processed,
+            &effects_snapshot,
+        );
+    }
+    let recording = recorder
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some();
+    match ring.publish(job.width, job.height, &processed) {
+        Ok(seq) => {
+            mark_preview_ready(preview, subscribers, ring, job.width, job.height, seq);
+            if recording {
+                if let Some(rec) = recorder
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    rec.try_push(job.width as usize, job.height as usize, processed);
+                }
+            }
+        }
+        Err(error) => {
+            emit_to(
+                subscribers,
+                "camera.failed",
+                json!({"id": "", "error": format!("frame publish: {error}")}),
+            );
+            stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 impl Backend {
     pub fn new(ring: Arc<FrameRing>) -> Arc<Self> {
         Arc::new(Self {
@@ -776,24 +872,94 @@ fn camera_thread(
     let front = facing == "front";
     let mut opened = false;
     let mut result_sent = false;
-    let mut live_stock = LiveStockProcessor::new();
-    loop {
+    let pending: EffectQueue = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    let effect_join = {
+        let pending = pending.clone();
+        let stop_effect = stop.clone();
+        let ring = ring.clone();
+        let preview = preview.clone();
+        let subscribers = subscribers.clone();
+        let effects = effects.clone();
+        let recorder = recorder.clone();
+        let mirror_front = mirror_front.clone();
+        thread::Builder::new()
+            .name("duxcamera-preview-effect".into())
+            .spawn(move || {
+                let mut live_stock = LiveStockProcessor::new();
+                loop {
+                    let job = {
+                        let (lock, cv) = &*pending;
+                        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            if let Some(job) = guard.take() {
+                                break Some(job);
+                            }
+                            if stop_effect.load(Ordering::SeqCst) {
+                                break None;
+                            }
+                            let (next, _) = cv
+                                .wait_timeout(guard, Duration::from_millis(50))
+                                .unwrap_or_else(|p| p.into_inner());
+                            guard = next;
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+                    process_effect_frame(
+                        job,
+                        &ring,
+                        &preview,
+                        &subscribers,
+                        &effects,
+                        &recorder,
+                        front,
+                        &mirror_front,
+                        &mut live_stock,
+                        &stop_effect,
+                    );
+                }
+            })
+            .ok()
+    };
+    let mut newest: Option<(u32, u32, u32, u64)> = None;
+    'outer: loop {
         if stop.load(Ordering::SeqCst) {
             if !result_sent {
                 let _ = opened_tx.send(Err("camera open cancelled".into()));
             }
             break;
         }
-        match session.next(false) {
-            Ok(Some(reply)) => {
-                if !opened {
+        // Drain every reply already queued. Only the newest frame is kept;
+        // older hardware slots are released immediately so Braun can refill
+        // them instead of building a FIFO latency backlog.
+        let mut read_any = false;
+        'inner: loop {
+            match session.next(false) {
+                Ok(Some(reply)) => {
+                    read_any = true;
                     match reply {
+                        Reply::Frame {
+                            slot,
+                            width,
+                            height,
+                            sequence,
+                        } if opened => {
+                            if let Some((old_slot, _, _, _)) =
+                                newest.replace((slot, width, height, sequence))
+                            {
+                                let _ = session.send(&Request::Release(old_slot), &[]);
+                            }
+                        }
+                        Reply::Frame { slot, .. } => {
+                            let _ = session.send(&Request::Release(slot), &[]);
+                        }
                         Reply::Opened {
                             width,
                             height,
                             lens: lens_available,
                             ..
-                        } => {
+                        } if !opened => {
                             opened = true;
                             result_sent = true;
                             lens.store(lens_available, Ordering::Relaxed);
@@ -820,50 +986,121 @@ fn camera_thread(
                                 }),
                             );
                         }
-                        Reply::Failed(0, error) => {
+                        Reply::Failed(0, error) if !opened => {
                             result_sent = true;
                             let _ = opened_tx.send(Err(error));
                             stop.store(true, Ordering::SeqCst);
-                            break;
+                            break 'outer;
                         }
-                        _ => {}
+                        _ if !opened => {}
+                        other => {
+                            if !handle_reply(
+                                &mut session,
+                                other,
+                                &stop,
+                                &subscribers,
+                                &shot_jobs,
+                            ) {
+                                break 'outer;
+                            }
+                        }
                     }
-                } else if !handle_reply(
-                    &mut session,
-                    reply,
-                    &stop,
-                    &subscribers,
-                    &ring,
-                    &preview,
-                    &effects,
-                    &mut live_stock,
-                    &shot_jobs,
-                    &recorder,
-                    front,
-                    &mirror_front,
-                ) {
-                    break;
+                }
+                Ok(None) => break 'inner,
+                Err(error) => {
+                    if !result_sent {
+                        let _ = opened_tx.send(Err(error.to_string()));
+                    } else {
+                        emit_to(
+                            &subscribers,
+                            "camera.failed",
+                            json!({"id": id, "error": error.to_string()}),
+                        );
+                    }
+                    stop.store(true, Ordering::SeqCst);
+                    break 'outer;
                 }
             }
-            Ok(None) => {
-                let _ = session.poll(30);
-            }
-            Err(error) => {
-                if !result_sent {
-                    let _ = opened_tx.send(Err(error.to_string()));
-                } else {
-                    emit_to(
-                        &subscribers,
-                        "camera.failed",
-                        json!({"id": id, "error": error.to_string()}),
-                    );
+        }
+        if let Some((slot, width, height, _sequence)) = newest.take() {
+            let Some(frame) = session.frame(slot, width, height) else {
+                let _ = session.send(&Request::Release(slot), &[]);
+                if !read_any {
+                    let _ = session.poll(30);
                 }
-                stop.store(true, Ordering::SeqCst);
-                break;
+                continue;
+            };
+            let effects_active = effects
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active();
+            let unmirror = front && !mirror_front.load(Ordering::Relaxed);
+            if effects_active || unmirror {
+                let bgra = frame.to_vec();
+                let _ = session.send(&Request::Release(slot), &[]);
+                let (lock, cv) = &*pending;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    *guard = Some(PendingFrame {
+                        width,
+                        height,
+                        bgra,
+                    });
+                }
+                cv.notify_one();
+            } else {
+                let recording = recorder
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some();
+                let publish = ring.publish(width, height, frame);
+                let record_copy = recording.then(|| frame.to_vec());
+                let _ = session.send(&Request::Release(slot), &[]);
+                match publish {
+                    Ok(seq) => {
+                        mark_preview_ready(
+                            &preview,
+                            &subscribers,
+                            &ring,
+                            width,
+                            height,
+                            seq,
+                        );
+                        if let Some(bgra) = record_copy {
+                            if let Some(rec) = recorder
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                            {
+                                rec.try_push(width as usize, height as usize, bgra);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        emit_to(
+                            &subscribers,
+                            "camera.failed",
+                            json!({"id": "", "error": format!("frame publish: {error}")}),
+                        );
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
             }
+        }
+        if !read_any {
+            let _ = session.poll(30);
         }
     }
     stop.store(true, Ordering::SeqCst);
+    {
+        let (lock, cv) = &*pending;
+        lock.lock().unwrap_or_else(|p| p.into_inner()).take();
+        cv.notify_all();
+    }
+    if let Some(join) = effect_join {
+        let _ = join.join();
+    }
     emit_to(&subscribers, "camera.closed", json!({"id": id}));
 }
 
@@ -873,104 +1110,12 @@ fn handle_reply(
     reply: Reply,
     stop: &AtomicBool,
     subscribers: &Subscribers,
-    ring: &FrameRing,
-    preview: &Mutex<PreviewState>,
-    effects: &Mutex<LiveEffects>,
-    live_stock: &mut LiveStockProcessor,
     shot_jobs: &Mutex<HashMap<u32, ShotJob>>,
-    recorder: &Mutex<Option<Recorder>>,
-    front: bool,
-    mirror_front: &AtomicBool,
 ) -> bool {
     match reply {
         Reply::Opened { .. } => true,
-        Reply::Frame {
-            slot,
-            width,
-            height,
-            sequence,
-        } => {
-            let Some(frame) = session.frame(slot, width, height) else {
-                let _ = session.send(&Request::Release(slot), &[]);
-                return true;
-            };
-            let effects_snapshot = effects
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let recording = recorder
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some();
-            let unmirror = front && !mirror_front.load(Ordering::Relaxed);
-            let (publish, record_copy) = if effects_snapshot.active() || unmirror {
-                let mut processed = frame.to_vec();
-                if unmirror {
-                    flip_bgra_horizontal(&mut processed, width as usize, height as usize);
-                }
-                if effects_snapshot.active() {
-                    // Release the Braun slot before the (potentially ~100 ms)
-                    // stock bokeh pass so the next preview frame can arrive.
-                    let _ = session.send(&Request::Release(slot), &[]);
-                    let _ = live_stock.apply_bgra(
-                        width as usize,
-                        height as usize,
-                        &mut processed,
-                        &effects_snapshot,
-                    );
-                    let publish = ring.publish(width, height, &processed);
-                    (publish, recording.then_some(processed))
-                } else {
-                    let publish = ring.publish(width, height, &processed);
-                    let record_copy = recording.then_some(processed);
-                    let _ = session.send(&Request::Release(slot), &[]);
-                    (publish, record_copy)
-                }
-            } else {
-                let publish = ring.publish(width, height, frame);
-                let record_copy = recording.then(|| frame.to_vec());
-                let _ = session.send(&Request::Release(slot), &[]);
-                (publish, record_copy)
-            };
-            match publish {
-                Ok(seq) => {
-                    {
-                        let mut p = preview.lock().unwrap_or_else(|p| p.into_inner());
-                        p.width = width;
-                        p.height = height;
-                        p.ready = true;
-                    }
-                    emit_to(
-                        subscribers,
-                        "preview.frame",
-                        json!({
-                            "sequence": seq,
-                            "braun_sequence": sequence,
-                            "width": width,
-                            "height": height,
-                            "path": ring.path(),
-                        }),
-                    );
-                    if let Some(bgra) = record_copy {
-                        if let Some(rec) = recorder
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                        {
-                            rec.try_push(width as usize, height as usize, bgra);
-                        }
-                    }
-                }
-                Err(error) => {
-                    emit_to(
-                        subscribers,
-                        "camera.failed",
-                        json!({"id": "", "error": format!("frame publish: {error}")}),
-                    );
-                    stop.store(true, Ordering::SeqCst);
-                    return false;
-                }
-            }
+        Reply::Frame { slot, .. } => {
+            let _ = session.send(&Request::Release(slot), &[]);
             true
         }
         Reply::Captured(shot) => {

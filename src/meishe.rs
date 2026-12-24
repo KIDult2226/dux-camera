@@ -65,11 +65,11 @@ impl Helper {
         if len > 64 * 1024 * 1024 {
             return Err("Meishe helper reply too large".into());
         }
-        let mut payload = vec![0u8; len];
-        self.stdout
-            .read_exact(&mut payload)
-            .map_err(|e| format!("Meishe helper payload: {e}"))?;
         if status != 0 {
+            let mut payload = vec![0u8; len];
+            self.stdout
+                .read_exact(&mut payload)
+                .map_err(|e| format!("Meishe helper payload: {e}"))?;
             return Err(format!(
                 "Meishe helper: {}",
                 String::from_utf8_lossy(&payload).trim()
@@ -78,7 +78,10 @@ impl Helper {
         if len != need {
             return Err(format!("Meishe helper returned {len} bytes, expected {need}"));
         }
-        *nv21 = payload;
+        nv21.resize(need, 0);
+        self.stdout
+            .read_exact(&mut nv21[..need])
+            .map_err(|e| format!("Meishe helper payload: {e}"))?;
         Ok(())
     }
 }
@@ -261,9 +264,7 @@ impl MeisheClient {
             return Err("invalid Meishe crop".into());
         }
         self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy)?;
-        let out = nv12::nv21_to_bgra_bt601(&nv21, w, h);
-        let copy = out.len().min(bgra.len());
-        bgra[..copy].copy_from_slice(&out[..copy]);
+        nv12::nv21_to_bgra_bt601_into(&nv21, w, h, bgra);
         Ok(())
     }
 

@@ -511,8 +511,11 @@ Singleton {
             "filter_strength": 10,
             "bokeh": !root.compareOriginal && SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
             "beauty": root.beautyPayload(),
-            "denoise": !root.compareOriginal
-        };
+            // Braun's GPU preview already demosaics, tone-maps and runs
+            // motion-adaptive temporal denoise; never stack the CPU luma
+            // blur on top of it by default.
+            "denoise": false
+        }
     }
 
     function applyEffects() {
@@ -582,7 +585,7 @@ Singleton {
                 "stock_filter": root.compareOriginal ? -1 : SettingsData.stockFilter,
                 "filter_strength": 10,
                 "bokeh": !root.compareOriginal && SettingsData.stockBokeh && (root.mode === "portrait" || root.mode === "video"),
-                "denoise": !root.compareOriginal
+                "denoise": false
             }, res => {
                 if (res.error) {
                     root.recordingBusy = false;

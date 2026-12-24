@@ -1,5 +1,12 @@
 //! BGRA8888 -> NV12 (BT.709 limited range) conversion for the Iris encoder.
 
+fn workers_for(rows: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, 4)
+        .min(rows.max(1))
+}
+
 pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize, usize, Vec<u8>) {
     let width = src_width & !1;
     let height = src_height & !1;
@@ -10,42 +17,60 @@ pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize,
     if width == 0 || height == 0 || bgra.len() < stride * src_height {
         return (width, height, out);
     }
+    let pairs = height / 2;
+    let count = workers_for(pairs);
+    let chunk = pairs.div_ceil(count).max(1);
     let (y_plane, uv_plane) = out.split_at_mut(y_len);
-    let mut y = 0usize;
-    let mut uv = 0usize;
-    let mut row = 0usize;
-    while row < height {
-        let row0 = &bgra[row * stride..row * stride + width * 4];
-        let row1 = &bgra[(row + 1) * stride..(row + 1) * stride + width * 4];
-        let mut col = 0usize;
-        while col < width {
-            let o0 = col * 4;
-            let o1 = (col + 1) * 4;
-            let (b00, g00, r00) = (row0[o0] as i32, row0[o0 + 1] as i32, row0[o0 + 2] as i32);
-            let (b01, g01, r01) = (row0[o1] as i32, row0[o1 + 1] as i32, row0[o1 + 2] as i32);
-            let (b10, g10, r10) = (row1[o0] as i32, row1[o0 + 1] as i32, row1[o0 + 2] as i32);
-            let (b11, g11, r11) = (row1[o1] as i32, row1[o1 + 1] as i32, row1[o1 + 2] as i32);
+    std::thread::scope(|scope| {
+        for (index, (y_chunk, uv_chunk)) in y_plane
+            .chunks_mut(chunk * 2 * width)
+            .zip(uv_plane.chunks_mut(chunk * width))
+            .enumerate()
+        {
+            let pair0 = index * chunk;
+            scope.spawn(move || {
+                for (local_pair, uv_row) in uv_chunk.chunks_mut(width).enumerate() {
+                    let pair = pair0 + local_pair;
+                    let y_pair = &mut y_chunk[local_pair * 2 * width..][..2 * width];
+                    let (y_top, y_bottom) = y_pair.split_at_mut(width);
+                    let row = pair * 2;
+                    let row0 = &bgra[row * stride..row * stride + width * 4];
+                    let row1 = &bgra[(row + 1) * stride..(row + 1) * stride + width * 4];
+                    let mut col = 0usize;
+                    while col < width {
+                        let o0 = col * 4;
+                        let o1 = (col + 1) * 4;
+                        let (b00, g00, r00) =
+                            (row0[o0] as i32, row0[o0 + 1] as i32, row0[o0 + 2] as i32);
+                        let (b01, g01, r01) =
+                            (row0[o1] as i32, row0[o1 + 1] as i32, row0[o1 + 2] as i32);
+                        let (b10, g10, r10) =
+                            (row1[o0] as i32, row1[o0 + 1] as i32, row1[o0 + 2] as i32);
+                        let (b11, g11, r11) =
+                            (row1[o1] as i32, row1[o1 + 1] as i32, row1[o1 + 2] as i32);
 
-            y_plane[y + col] =
-                clamp_u8(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
-            y_plane[y + col + 1] =
-                clamp_u8(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
-            y_plane[y + width + col] =
-                clamp_u8(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
-            y_plane[y + width + col + 1] =
-                clamp_u8(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
+                        y_top[col] =
+                            clamp_u8(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
+                        y_top[col + 1] =
+                            clamp_u8(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
+                        y_bottom[col] =
+                            clamp_u8(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
+                        y_bottom[col + 1] =
+                            clamp_u8(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
 
-            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
-            uv_plane[uv] = clamp_u8(((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128);
-            uv_plane[uv + 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
-            uv += 2;
-            col += 2;
+                        let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                        let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                        let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+                        uv_row[col] =
+                            clamp_u8(((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128);
+                        uv_row[col + 1] =
+                            clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+                        col += 2;
+                    }
+                }
+            });
         }
-        y += width * 2;
-        row += 2;
-    }
+    });
     (width, height, out)
 }
 
@@ -106,78 +131,114 @@ pub fn bgra_to_nv21_bt601(bgra: &[u8], src_width: usize, src_height: usize) -> (
     if width == 0 || height == 0 || bgra.len() < stride * src_height {
         return (width, height, out);
     }
+    let pairs = height / 2;
+    let count = workers_for(pairs);
+    let chunk = pairs.div_ceil(count).max(1);
     let (y_plane, uv_plane) = out.split_at_mut(y_len);
-    let mut y = 0usize;
-    let mut vu = 0usize;
-    let mut row = 0usize;
-    while row < height {
-        let row0 = &bgra[row * stride..row * stride + width * 4];
-        let row1 = &bgra[(row + 1) * stride..(row + 1) * stride + width * 4];
-        let mut col = 0usize;
-        while col < width {
-            let o0 = col * 4;
-            let o1 = (col + 1) * 4;
-            let (b00, g00, r00) = (row0[o0] as i32, row0[o0 + 1] as i32, row0[o0 + 2] as i32);
-            let (b01, g01, r01) = (row0[o1] as i32, row0[o1 + 1] as i32, row0[o1 + 2] as i32);
-            let (b10, g10, r10) = (row1[o0] as i32, row1[o0 + 1] as i32, row1[o0 + 2] as i32);
-            let (b11, g11, r11) = (row1[o1] as i32, row1[o1 + 1] as i32, row1[o1 + 2] as i32);
-            y_plane[y + col] = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y_plane[y + col + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y_plane[y + width + col] =
-                clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y_plane[y + width + col + 1] =
-                clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
-            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
-            let u = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            let v = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-            uv_plane[vu] = v;
-            uv_plane[vu + 1] = u;
-            vu += 2;
-            col += 2;
+    std::thread::scope(|scope| {
+        for (index, (y_chunk, uv_chunk)) in y_plane
+            .chunks_mut(chunk * 2 * width)
+            .zip(uv_plane.chunks_mut(chunk * width))
+            .enumerate()
+        {
+            let pair0 = index * chunk;
+            scope.spawn(move || {
+                for (local_pair, uv_row) in uv_chunk.chunks_mut(width).enumerate() {
+                    let pair = pair0 + local_pair;
+                    let y_pair = &mut y_chunk[local_pair * 2 * width..][..2 * width];
+                    let (y_top, y_bottom) = y_pair.split_at_mut(width);
+                    let row = pair * 2;
+                    let row0 = &bgra[row * stride..row * stride + width * 4];
+                    let row1 = &bgra[(row + 1) * stride..(row + 1) * stride + width * 4];
+                    let mut col = 0usize;
+                    while col < width {
+                        let o0 = col * 4;
+                        let o1 = (col + 1) * 4;
+                        let (b00, g00, r00) =
+                            (row0[o0] as i32, row0[o0 + 1] as i32, row0[o0 + 2] as i32);
+                        let (b01, g01, r01) =
+                            (row0[o1] as i32, row0[o1 + 1] as i32, row0[o1 + 2] as i32);
+                        let (b10, g10, r10) =
+                            (row1[o0] as i32, row1[o0 + 1] as i32, row1[o0 + 2] as i32);
+                        let (b11, g11, r11) =
+                            (row1[o1] as i32, row1[o1 + 1] as i32, row1[o1 + 2] as i32);
+                        y_top[col] =
+                            clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                        y_top[col + 1] =
+                            clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                        y_bottom[col] =
+                            clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                        y_bottom[col + 1] =
+                            clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+                        let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                        let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                        let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+                        let u = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                        let v = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                        uv_row[col] = v;
+                        uv_row[col + 1] = u;
+                        col += 2;
+                    }
+                }
+            });
         }
-        y += width * 2;
-        row += 2;
-    }
+    });
     (width, height, out)
 }
 
 /// NV21 (BT.601 limited range) -> BGRA8888.
 pub fn nv21_to_bgra_bt601(nv21: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 4];
-    for px in out.chunks_exact_mut(4) {
-        px[3] = 255;
+    nv21_to_bgra_bt601_into(nv21, width, height, &mut out);
+    out
+}
+
+/// NV21 (BT.601 limited range) -> BGRA8888 into a caller-owned buffer.
+pub fn nv21_to_bgra_bt601_into(nv21: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let need = width * height * 4;
+    if out.len() < need {
+        return;
     }
+    out[..need].chunks_exact_mut(4).for_each(|px| px[3] = 255);
     let even_w = width & !1;
     let even_h = height & !1;
     if even_w == 0 || even_h == 0 {
-        return out;
+        return;
     }
     let y_len = even_w * even_h;
     if nv21.len() < y_len + y_len / 2 {
-        return out;
+        return;
     }
     let (y_plane, vu_plane) = nv21.split_at(y_len);
     let vu_stride = even_w;
-    for y in 0..even_h {
-        let yrow = &y_plane[y * even_w..y * even_w + even_w];
-        let vurow = &vu_plane[(y / 2) * vu_stride..(y / 2) * vu_stride + vu_stride];
-        let orow = y * width * 4;
-        for x in 0..even_w {
-            let c = (yrow[x] as i32 - 16) * 298;
-            let v = vurow[(x & !1)] as i32 - 128;
-            let u = vurow[(x & !1) + 1] as i32 - 128;
-            let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-            let o = orow + x * 4;
-            out[o] = b;
-            out[o + 1] = g;
-            out[o + 2] = r;
+    let count = workers_for(even_h);
+    let chunk = even_h.div_ceil(count).max(1);
+    let row_bytes = width * 4;
+    std::thread::scope(|scope| {
+        for (index, out_chunk) in out[..need].chunks_mut(chunk * row_bytes).enumerate() {
+            let y0 = index * chunk;
+            scope.spawn(move || {
+                for (local_y, row) in out_chunk.chunks_mut(row_bytes).enumerate() {
+                    let y = y0 + local_y;
+                    let yrow = &y_plane[y * even_w..y * even_w + even_w];
+                    let vurow = &vu_plane[(y / 2) * vu_stride..(y / 2) * vu_stride + vu_stride];
+                    for x in 0..even_w {
+                        let c = (yrow[x] as i32 - 16) * 298;
+                        let v = vurow[x & !1] as i32 - 128;
+                        let u = vurow[(x & !1) + 1] as i32 - 128;
+                        let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+                        let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+                        let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+                        let o = x * 4;
+                        row[o] = b;
+                        row[o + 1] = g;
+                        row[o + 2] = r;
+                        row[o + 3] = 255;
+                    }
+                }
+            });
         }
-    }
-    out
+    });
 }
 
 #[cfg(test)]

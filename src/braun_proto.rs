@@ -327,6 +327,31 @@ pub fn send(socket: RawFd, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
     }
 }
 
+/// Sends a reply without descriptors if the socket has room, never blocking
+/// the caller. Preview frames use this so one slow client cannot stall the
+/// broker's single hardware reader thread.
+pub fn try_send(socket: RawFd, bytes: &[u8]) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    loop {
+        let sent = unsafe {
+            libc::sendmsg(socket, &message, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub fn recv(
     socket: RawFd,
     wait: bool,
