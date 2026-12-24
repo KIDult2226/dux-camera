@@ -1,3 +1,18 @@
+> [!IMPORTANT]
+> **Y900 / TB522FU / SM8750 project** — maintained by [KIDult2226](https://github.com/KIDult2226) · part of the [Y900 / TB522FU Linux porting hub](https://github.com/KIDult2226/y900-porting).
+>
+> **Compared with upstream/original:** self-built application (no upstream fork); replaces the stock camera flow with a low-memory Rust + Qt Quick/QML Dux camera using Braun and Iris directly.
+>
+> **通用 / Universal**
+> - Rust backend + Qt Quick/QML Dux UI with matugen theming; `QtRhi` preview texture upload without QImage copies; pure-Rust MP4 muxer; no ffmpeg/GStreamer child processes; ROI focus state machine; clean-room live beauty/bokeh pipeline and optional stock algorithm bridge.
+>
+> **Y900 / 8E (SM8750) 专用 / specific**
+> - Y900 Braun services (`ov02b10`/`ov13b10`/`sc820acs`), `/dev/video16` Iris hardware H.264/HEVC recording, AAC audio via PulseAudio + libfdk-aac, live stock beauty/bokeh, ArcSoft HDRD/BST filters and Meishe front-beauty broker; 3x tablet controls, recording + still capture, front-mirror control; validated on Y900.
+>
+> **Branch**: `main` (`1df5c1e`) · **Distribution**: local `[y900-local]` package `dux-camera` (source cache; no GitHub release); firmware and stock `.so` assets are not redistributed.
+
+---
+
 # Dux Camera
 
 Y900 / Lenovo TB522FU 的原生相机与硬件录像应用，采用 Rust 后端 + Qt Quick/QML 前端（Dux Shell 组件与 matugen 主题），面向低内存、无 ffmpeg/GStreamer 的日常使用。
