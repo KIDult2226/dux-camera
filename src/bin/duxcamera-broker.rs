@@ -28,7 +28,9 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -304,6 +306,40 @@ impl Hardware {
         let fd = braun_client::connect_fd(bus_name)?;
         Ok(Self {
             fd,
+            send_lock: Mutex::new(()),
+        })
+    }
+
+    /// Opt-in experimental hardware backend: spawn a provider speaking the
+    /// Braun session protocol over an inherited SOCK_SEQPACKET fd (`--fd 3`).
+    fn spawn(cmd: &str) -> Result<Self, String> {
+        let (ours, theirs) = crate::braun_proto::pair()
+            .map_err(|e| format!("FD hardware socketpair: {e}"))?;
+        let exec_fd = theirs.as_raw_fd();
+        let mut command = Command::new(cmd);
+        command.arg("--fd").arg("3");
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(exec_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("spawn FD hardware provider {cmd}: {e}"))?;
+        drop(theirs);
+        let _ = thread::Builder::new()
+            .name("broker-fd-hw-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(Self {
+            fd: ours,
             send_lock: Mutex::new(()),
         })
     }
@@ -663,10 +699,61 @@ fn log_meishe_fallback(error: &str) {
     }
 }
 
+fn fd_cameras() -> Vec<braun_client::CameraInfo> {
+    vec![
+        braun_client::CameraInfo {
+            id: "sc820acs".into(),
+            name: "Y900 FD 前摄".into(),
+            facing: "front".into(),
+            role: "front".into(),
+            zoom: None,
+            width: 1632,
+            height: 1224,
+            lens: false,
+            tuned: true,
+        },
+        braun_client::CameraInfo {
+            id: "ov13b10".into(),
+            name: "Y900 FD 后主摄".into(),
+            facing: "back".into(),
+            role: "main".into(),
+            zoom: None,
+            width: 1402,
+            height: 1040,
+            lens: true,
+            tuned: true,
+        },
+        braun_client::CameraInfo {
+            id: "ov02b10".into(),
+            name: "Y900 FD 后微距".into(),
+            facing: "back".into(),
+            role: "aux".into(),
+            zoom: None,
+            width: 800,
+            height: 600,
+            lens: false,
+            tuned: true,
+        },
+    ]
+}
+
 impl Broker {
     fn new() -> Result<Arc<Self>, String> {
-        let hw_name = std::env::var("Y900_BROKER_HW_BUS").unwrap_or_else(|_| "org.braun.hw".into());
-        let hw = Hardware::connect(&hw_name)?;
+        let fd_cmd = std::env::var("Y900_BROKER_HW_CMD")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let hw_name = if fd_cmd.is_some() {
+            "y900-fd-hw".to_string()
+        } else {
+            std::env::var("Y900_BROKER_HW_BUS").unwrap_or_else(|_| "org.braun.hw".into())
+        };
+        let (hw, cameras) = if let Some(cmd) = fd_cmd {
+            (Hardware::spawn(&cmd)?, fd_cameras())
+        } else {
+            let hw = Hardware::connect(&hw_name)?;
+            let cameras = braun_client::cameras_from(&hw_name).unwrap_or_default();
+            (hw, cameras)
+        };
         let config_path = std::env::var("Y900_CAMERA_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/var/lib/y900-camera/config.json"));
@@ -675,7 +762,6 @@ impl Broker {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| SystemBeauty::from_json(&value))
             .unwrap_or_default();
-        let cameras = braun_client::cameras_from(&hw_name).unwrap_or_default();
         let meishe = Arc::new(meishe::MeisheClient::new());
         let beauty = BeautyWorker::spawn(meishe.clone())?;
         let broker = Arc::new(Self {
@@ -1830,7 +1916,13 @@ impl BraunService {
 
     #[zbus(property)]
     fn cameras(&self) -> Vec<HashMap<String, OwnedValue>> {
-        let cameras = braun_client::cameras_from(&self.broker.hw_name).unwrap_or_default();
+        let cameras = self
+            .broker
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cameras
+            .clone();
         cameras
             .into_iter()
             .map(|camera| {
