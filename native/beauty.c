@@ -1,9 +1,19 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/videodev2.h>
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <turbojpeg.h>
 #include <unistd.h>
 
@@ -832,6 +842,262 @@ done:
     return result;
 }
 
+static int hw_jpeg_ioctl(int fd, unsigned long req, void *arg) {
+    int rc;
+    do {
+        rc = ioctl(fd, req, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static int hw_jpeg_find_device(char *path, size_t path_len) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static char cached[64];
+    static int scanned; /* 0 = unknown, 1 = found, -1 = absent */
+    const char *override = getenv("DUXCAMERA_HW_JPEG_DEVICE");
+
+    if (override && override[0]) {
+        if (strlen(override) >= path_len)
+            return -1;
+        strcpy(path, override);
+        return 0;
+    }
+
+    pthread_mutex_lock(&lock);
+    if (!scanned) {
+        for (int i = 0; i < 96; ++i) {
+            char candidate[32];
+            snprintf(candidate, sizeof(candidate), "/dev/video%d", i);
+            int fd = open(candidate, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0)
+                continue;
+            struct v4l2_capability cap;
+            memset(&cap, 0, sizeof(cap));
+            if (hw_jpeg_ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+                strcmp((char *)cap.driver, "qcom-jpeg-enc") == 0) {
+                snprintf(cached, sizeof(cached), "%s", candidate);
+                close(fd);
+                scanned = 1;
+                break;
+            }
+            close(fd);
+        }
+        if (!scanned)
+            scanned = -1;
+    }
+    if (scanned > 0 && strlen(cached) < path_len)
+        strcpy(path, cached);
+    pthread_mutex_unlock(&lock);
+    return scanned > 0 ? 0 : -1;
+}
+
+/*
+ * Encode one NV12/NV21 frame with the SM8750 hardware JPEG v420 M2M engine
+ * (/dev/videoN "qcom-jpeg-enc"). Returns 0 on success, -1 when the device or
+ * this geometry is unavailable so the caller can fall back to libjpeg-turbo.
+ */
+static int hw_jpeg_encode(const unsigned char *src, size_t src_len,
+                          int width, int height, unsigned int fourcc,
+                          int quality, unsigned char **out,
+                          size_t *out_len) {
+    const char *toggle = getenv("DUXCAMERA_HW_JPEG");
+    if (toggle && strcmp(toggle, "0") == 0)
+        return -1;
+    if (!src || !out || !out_len || width < 256 || height < 256 ||
+        width > 8192 || height > 8192 || (width % 16) != 0 ||
+        (height % 16) != 0)
+        return -1;
+    size_t need = (size_t)width * (size_t)height * 3 / 2;
+    if (src_len < need)
+        return -1;
+
+    char dev[64];
+    if (hw_jpeg_find_device(dev, sizeof(dev)) != 0)
+        return -1;
+    int fd = open(dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+
+    int result = -1;
+    int streaming_out = 0, streaming_cap = 0;
+    void *ymap = MAP_FAILED, *uvmap = MAP_FAILED, *cmap = MAP_FAILED;
+    size_t ylen = 0, uvlen = 0, clen = 0;
+    struct v4l2_format of, cf;
+    struct v4l2_requestbuffers rq;
+    struct v4l2_plane op[2], cp[1];
+    struct v4l2_buffer ob, cb;
+    unsigned char *jpg = NULL;
+
+    int q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
+    struct v4l2_control ctl = {
+        .id = V4L2_CID_JPEG_COMPRESSION_QUALITY,
+        .value = q,
+    };
+    if (hw_jpeg_ioctl(fd, VIDIOC_S_CTRL, &ctl) != 0)
+        goto cleanup;
+
+    memset(&of, 0, sizeof(of));
+    of.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    of.fmt.pix_mp.width = (unsigned int)width;
+    of.fmt.pix_mp.height = (unsigned int)height;
+    of.fmt.pix_mp.pixelformat = fourcc;
+    of.fmt.pix_mp.num_planes = 2;
+    if (hw_jpeg_ioctl(fd, VIDIOC_S_FMT, &of) != 0)
+        goto cleanup;
+    if (of.fmt.pix_mp.width != (unsigned int)width ||
+        of.fmt.pix_mp.height != (unsigned int)height ||
+        of.fmt.pix_mp.num_planes < 2)
+        goto cleanup;
+    unsigned int ybpl = of.fmt.pix_mp.plane_fmt[0].bytesperline;
+    unsigned int uvbpl = of.fmt.pix_mp.plane_fmt[1].bytesperline;
+    if (ybpl < (unsigned int)width || uvbpl < (unsigned int)width)
+        goto cleanup;
+
+    memset(&cf, 0, sizeof(cf));
+    cf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cf.fmt.pix_mp.width = (unsigned int)width;
+    cf.fmt.pix_mp.height = (unsigned int)height;
+    cf.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_JPEG;
+    cf.fmt.pix_mp.num_planes = 1;
+    if (hw_jpeg_ioctl(fd, VIDIOC_S_FMT, &cf) != 0)
+        goto cleanup;
+
+    memset(&rq, 0, sizeof(rq));
+    rq.count = 1;
+    rq.memory = V4L2_MEMORY_MMAP;
+    rq.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    if (hw_jpeg_ioctl(fd, VIDIOC_REQBUFS, &rq) != 0)
+        goto cleanup;
+    memset(&rq, 0, sizeof(rq));
+    rq.count = 1;
+    rq.memory = V4L2_MEMORY_MMAP;
+    rq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (hw_jpeg_ioctl(fd, VIDIOC_REQBUFS, &rq) != 0)
+        goto cleanup;
+
+    memset(op, 0, sizeof(op));
+    memset(&ob, 0, sizeof(ob));
+    ob.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    ob.memory = V4L2_MEMORY_MMAP;
+    ob.index = 0;
+    ob.m.planes = op;
+    ob.length = 2;
+    if (hw_jpeg_ioctl(fd, VIDIOC_QUERYBUF, &ob) != 0)
+        goto cleanup;
+
+    memset(cp, 0, sizeof(cp));
+    memset(&cb, 0, sizeof(cb));
+    cb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cb.memory = V4L2_MEMORY_MMAP;
+    cb.index = 0;
+    cb.m.planes = cp;
+    cb.length = 1;
+    if (hw_jpeg_ioctl(fd, VIDIOC_QUERYBUF, &cb) != 0)
+        goto cleanup;
+
+    ylen = op[0].length;
+    uvlen = op[1].length;
+    clen = cp[0].length;
+    if (ylen < (size_t)ybpl * (size_t)height ||
+        uvlen < (size_t)uvbpl * (size_t)(height / 2) || clen < 4)
+        goto cleanup;
+    ymap = mmap(NULL, ylen, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                op[0].m.mem_offset);
+    uvmap = mmap(NULL, uvlen, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                 op[1].m.mem_offset);
+    cmap = mmap(NULL, clen, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                cp[0].m.mem_offset);
+    if (ymap == MAP_FAILED || uvmap == MAP_FAILED || cmap == MAP_FAILED)
+        goto cleanup;
+
+    /* Copy Y and interleaved UV/VU planes, honouring the hardware stride. */
+    const unsigned char *src_y = src;
+    const unsigned char *src_uv = src + (size_t)width * (size_t)height;
+    for (int row = 0; row < height; ++row)
+        memcpy((unsigned char *)ymap + (size_t)row * ybpl,
+               src_y + (size_t)row * (size_t)width, (size_t)width);
+    for (int row = 0; row < height / 2; ++row)
+        memcpy((unsigned char *)uvmap + (size_t)row * uvbpl,
+               src_uv + (size_t)row * (size_t)width, (size_t)width);
+
+    int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    if (hw_jpeg_ioctl(fd, VIDIOC_STREAMON, &type) != 0)
+        goto cleanup;
+    streaming_out = 1;
+    type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (hw_jpeg_ioctl(fd, VIDIOC_STREAMON, &type) != 0)
+        goto cleanup;
+    streaming_cap = 1;
+
+    memset(op, 0, sizeof(op));
+    op[0].bytesused = of.fmt.pix_mp.plane_fmt[0].sizeimage;
+    op[0].length = ylen;
+    op[1].bytesused = of.fmt.pix_mp.plane_fmt[1].sizeimage;
+    op[1].length = uvlen;
+    memset(&ob, 0, sizeof(ob));
+    ob.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    ob.memory = V4L2_MEMORY_MMAP;
+    ob.index = 0;
+    ob.m.planes = op;
+    ob.length = 2;
+    memset(cp, 0, sizeof(cp));
+    cp[0].length = clen;
+    memset(&cb, 0, sizeof(cb));
+    cb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    cb.memory = V4L2_MEMORY_MMAP;
+    cb.index = 0;
+    cb.m.planes = cp;
+    cb.length = 1;
+    if (hw_jpeg_ioctl(fd, VIDIOC_QBUF, &cb) != 0 ||
+        hw_jpeg_ioctl(fd, VIDIOC_QBUF, &ob) != 0)
+        goto cleanup;
+
+    struct pollfd pfd = {
+        .fd = fd,
+        .events = POLLIN | POLLERR,
+    };
+    if (poll(&pfd, 1, 3000) <= 0)
+        goto cleanup;
+    if (hw_jpeg_ioctl(fd, VIDIOC_DQBUF, &cb) != 0 ||
+        hw_jpeg_ioctl(fd, VIDIOC_DQBUF, &ob) != 0)
+        goto cleanup;
+    size_t used = cp[0].bytesused;
+    if (used < 4 || used > clen)
+        goto cleanup;
+    const unsigned char *bytes = (const unsigned char *)cmap;
+    if (bytes[0] != 0xff || bytes[1] != 0xd8 ||
+        bytes[used - 2] != 0xff || bytes[used - 1] != 0xd9)
+        goto cleanup;
+    jpg = (unsigned char *)malloc(used);
+    if (!jpg)
+        goto cleanup;
+    memcpy(jpg, bytes, used);
+    *out = jpg;
+    *out_len = used;
+    jpg = NULL;
+    result = 0;
+
+cleanup:
+    if (streaming_out) {
+        int t = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        hw_jpeg_ioctl(fd, VIDIOC_STREAMOFF, &t);
+    }
+    if (streaming_cap) {
+        int t = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        hw_jpeg_ioctl(fd, VIDIOC_STREAMOFF, &t);
+    }
+    if (ymap != MAP_FAILED)
+        munmap(ymap, ylen);
+    if (uvmap != MAP_FAILED)
+        munmap(uvmap, uvlen);
+    if (cmap != MAP_FAILED)
+        munmap(cmap, clen);
+    if (jpg)
+        free(jpg);
+    close(fd);
+    return result;
+}
+
 int dx_nv12_to_jpeg_file(const char *src_path, int width, int height,
                          const char *dst_path, int quality, char *err,
                          size_t err_len) {
@@ -850,6 +1116,17 @@ int dx_nv12_to_jpeg_file(const char *src_path, int width, int height,
         free(nv12);
         set_err(err, err_len, "nv12 size", "truncated");
         return -1;
+    }
+    {
+        unsigned char *hw = NULL;
+        size_t hw_len = 0;
+        if (hw_jpeg_encode(nv12, need, width, height, V4L2_PIX_FMT_NV12M,
+                           quality, &hw, &hw_len) == 0) {
+            int wr = write_atomic_file(dst_path, hw, hw_len, err, err_len);
+            free(hw);
+            free(nv12);
+            return wr;
+        }
     }
     unsigned char *bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
     if (!bgra) {
@@ -1031,6 +1308,17 @@ int dx_nv21_to_jpeg_file(const char *src_path, int width, int height,
         set_err(err, err_len, "nv21 size", "truncated");
         return -1;
     }
+    {
+        unsigned char *hw = NULL;
+        size_t hw_len = 0;
+        if (hw_jpeg_encode(nv21, need, width, height, V4L2_PIX_FMT_NV21M,
+                           quality, &hw, &hw_len) == 0) {
+            int wr = write_atomic_file(dst_path, hw, hw_len, err, err_len);
+            free(hw);
+            free(nv21);
+            return wr;
+        }
+    }
     unsigned char *bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
     if (!bgra) {
         free(nv21);
@@ -1151,6 +1439,16 @@ int dx_nv21_to_jpeg_mem(const unsigned char *nv21, size_t nv21_len, int width,
     if (nv21_len < need) {
         set_err(err, err_len, "nv21 size", "truncated");
         return -1;
+    }
+    {
+        unsigned char *hw = NULL;
+        size_t hw_len = 0;
+        if (hw_jpeg_encode(nv21, need, width, height, V4L2_PIX_FMT_NV21M,
+                           quality, &hw, &hw_len) == 0) {
+            *out_jpeg = hw;
+            *out_len = hw_len;
+            return 0;
+        }
     }
     int result = -1;
     unsigned char *bgra = NULL;
