@@ -22,6 +22,10 @@ struct Helper {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Reused BT.601 NV21 conversion buffer; the helper and broker both run
+    /// one frame at a time so one scratch buffer avoids per-frame allocation
+    /// and zero-fill of ~3-8 MiB.
+    nv21: Vec<u8>,
 }
 
 impl Helper {
@@ -83,6 +87,35 @@ impl Helper {
             .read_exact(&mut nv21[..need])
             .map_err(|e| format!("Meishe helper payload: {e}"))?;
         Ok(())
+    }
+
+    fn process_bgra(
+        &mut self,
+        bgra: &mut [u8],
+        width: usize,
+        height: usize,
+        smooth: f32,
+        whiten: f32,
+        rosy: f32,
+    ) -> Result<(), String> {
+        if width < 2 || height < 2 || bgra.len() < width * height * 4 {
+            return Err("invalid BGRA frame for Meishe".into());
+        }
+        let mut nv21 = std::mem::take(&mut self.nv21);
+        let (w, h) = nv12::bgra_to_nv21_bt601_into(bgra, width, height, &mut nv21);
+        let result = if w < 2 || h < 2 {
+            Err("invalid Meishe crop".into())
+        } else {
+            match self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy) {
+                Ok(()) => {
+                    nv12::nv21_to_bgra_bt601_into(&nv21, w, h, bgra);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        self.nv21 = nv21;
+        result
     }
 }
 
@@ -203,6 +236,7 @@ impl MeisheClient {
             child,
             stdin,
             stdout,
+            nv21: Vec::new(),
         })
     }
 
@@ -256,16 +290,9 @@ impl MeisheClient {
         whiten: f32,
         rosy: f32,
     ) -> Result<(), String> {
-        if width < 2 || height < 2 || bgra.len() < width * height * 4 {
-            return Err("invalid BGRA frame for Meishe".into());
-        }
-        let (w, h, mut nv21) = nv12::bgra_to_nv21_bt601(bgra, width, height);
-        if w < 2 || h < 2 {
-            return Err("invalid Meishe crop".into());
-        }
-        self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy)?;
-        nv12::nv21_to_bgra_bt601_into(&nv21, w, h, bgra);
-        Ok(())
+        self.with_helper(|helper| {
+            helper.process_bgra(bgra, width, height, smooth, whiten, rosy)
+        })
     }
 
     pub fn process_jpeg(

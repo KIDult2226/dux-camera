@@ -1,10 +1,13 @@
 //! BGRA8888 -> NV12 (BT.709 limited range) conversion for the Iris encoder.
 
 fn workers_for(rows: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .clamp(1, 4)
-        .min(rows.max(1))
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    (*CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .clamp(1, 4)
+    }))
+    .min(rows.max(1))
 }
 
 pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize, usize, Vec<u8>) {
@@ -27,8 +30,10 @@ pub fn bgra_to_nv12_into(
     let y_len = width * height;
     let uv_len = width * height / 2;
     let need = y_len + uv_len;
-    out.clear();
-    out.resize(need, 0);
+    if out.len() != need {
+        out.clear();
+        out.resize(need, 0);
+    }
     if width == 0 || height == 0 || bgra.len() < stride * src_height {
         return (width, height);
     }
@@ -137,14 +142,31 @@ fn clamp_u8(value: i32) -> u8 {
 /// BGRA8888 -> NV21 (BT.601 limited range), matching the stock Meishe beauty
 /// effect frame format (`pixelFormat=NV21`, `isRec601=true`, limited range).
 pub fn bgra_to_nv21_bt601(bgra: &[u8], src_width: usize, src_height: usize) -> (usize, usize, Vec<u8>) {
+    let mut out = Vec::new();
+    let (width, height) = bgra_to_nv21_bt601_into(bgra, src_width, src_height, &mut out);
+    (width, height, out)
+}
+
+/// Converts BGRA8888 to BT.601 limited-range NV21 into a caller-owned buffer,
+/// reusing the allocation between frames.
+pub fn bgra_to_nv21_bt601_into(
+    bgra: &[u8],
+    src_width: usize,
+    src_height: usize,
+    out: &mut Vec<u8>,
+) -> (usize, usize) {
     let width = src_width & !1;
     let height = src_height & !1;
     let stride = src_width * 4;
     let y_len = width * height;
     let uv_len = width * height / 2;
-    let mut out = vec![0u8; y_len + uv_len];
+    let need = y_len + uv_len;
+    if out.len() != need {
+        out.clear();
+        out.resize(need, 0);
+    }
     if width == 0 || height == 0 || bgra.len() < stride * src_height {
-        return (width, height, out);
+        return (width, height);
     }
     let pairs = height / 2;
     let count = workers_for(pairs);
@@ -198,7 +220,7 @@ pub fn bgra_to_nv21_bt601(bgra: &[u8], src_width: usize, src_height: usize) -> (
             });
         }
     });
-    (width, height, out)
+    (width, height)
 }
 
 /// NV21 (BT.601 limited range) -> BGRA8888.

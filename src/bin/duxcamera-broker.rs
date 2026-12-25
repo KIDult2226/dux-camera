@@ -338,8 +338,10 @@ impl BeautyWorker {
             .unwrap_or_else(|p| p.into_inner())
             .pop()
             .unwrap_or_default();
-        buf.clear();
-        buf.resize(length, 0);
+        if buf.len() != length {
+            buf.clear();
+            buf.resize(length, 0);
+        }
         buf
     }
 
@@ -386,6 +388,42 @@ impl BeautyWorker {
             } = job;
             let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
                 HashMap::new();
+            let first_profile = targets.first().map(|(_, profile)| profile);
+            let one_profile = first_profile.is_some_and(|first| {
+                targets
+                    .iter()
+                    .all(|(_, profile)| profile.key() == first.key())
+            });
+            if one_profile {
+                // Single profile (the common single-app case): process the
+                // hardware buffer in place instead of cloning ~8 MiB.
+                let profile = first_profile.expect("non-empty targets");
+                let (smooth, whiten, rosy) = (profile.smooth, profile.whiten, profile.rosy);
+                let mut processed = raw;
+                if let Err(error) = self.meishe.process_bgra(
+                    &mut processed,
+                    width as usize,
+                    height as usize,
+                    smooth,
+                    whiten,
+                    rosy,
+                ) {
+                    log_meishe_fallback(&error);
+                    profile.apply_bgra(&mut processed, width as usize, height as usize);
+                }
+                for (client, _) in targets {
+                    deliver_preview(
+                        &client,
+                        &stream_id,
+                        processed.as_slice(),
+                        width,
+                        height,
+                        sequence,
+                    );
+                }
+                self.recycle(processed);
+                continue;
+            }
             for (client, profile) in targets {
                 let key = profile.key();
                 let processed = if let Some(existing) = variants.get(&key) {
@@ -1541,6 +1579,16 @@ fn axis_samples(out_len: usize, src_start: usize, src_len: usize, limit: usize) 
         .collect()
 }
 
+fn v4l2_workers(max_rows: usize) -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    (*CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .clamp(1, 4)
+    }))
+    .min(max_rows.max(1))
+}
+
 fn bgra_to_yuy2_into(
     bgra: &[u8],
     sw: usize,
@@ -1559,40 +1607,42 @@ fn bgra_to_yuy2_into(
         out[..need].fill(0);
         return;
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
-        .clamp(1, 4)
-        .min(dh.max(1));
+    let workers = v4l2_workers(dh.max(1));
     let chunk = dh.div_ceil(workers).max(1);
     std::thread::scope(|scope| {
         for (index, out_chunk) in out[..need].chunks_mut(chunk * dw * 2).enumerate() {
             let y0 = index * chunk;
             scope.spawn(move || {
-                let sample = |x: usize, y: usize| -> (i32, i32, i32) {
-                    let (x0, wx) = cols[x];
-                    let (y0, wy) = rows[y];
-                    let x1 = (x0 + 1).min(sw - 1);
-                    let y1 = (y0 + 1).min(sh - 1);
-                    let i00 = (y0 * sw + x0) * 4;
-                    let i10 = (y0 * sw + x1) * 4;
-                    let i01 = (y1 * sw + x0) * 4;
-                    let i11 = (y1 * sw + x1) * 4;
-                    let mut rgb = [0i32; 3];
-                    for (ch, channel) in rgb.iter_mut().enumerate() {
-                        let idx = 2 - ch; // BGRA: blue first
-                        let top = bgra[i00 + idx] as i32 * (256 - wx as i32)
-                            + bgra[i10 + idx] as i32 * wx as i32;
-                        let bottom = bgra[i01 + idx] as i32 * (256 - wx as i32)
-                            + bgra[i11 + idx] as i32 * wx as i32;
-                        *channel =
-                            (top * (256 - wy as i32) + bottom * wy as i32 + (1 << 15)) >> 16;
-                    }
-                    (rgb[0], rgb[1], rgb[2])
-                };
                 for (local_y, row) in out_chunk.chunks_mut(dw * 2).enumerate() {
                     let y = y0 + local_y;
+                    let (sy0, wy) = rows[y];
+                    let sy1 = (sy0 + 1).min(sh - 1);
+                    let row0 = sy0 * sw * 4;
+                    let row1 = sy1 * sw * 4;
+                    let iwy = wy as i32;
+                    let wy_inv = 256 - iwy;
+                    let sample = |x: usize| -> (i32, i32, i32) {
+                        let (sx0, wx) = cols[x];
+                        let sx1 = (sx0 + 1).min(sw - 1);
+                        let i00 = row0 + sx0 * 4;
+                        let i10 = row0 + sx1 * 4;
+                        let i01 = row1 + sx0 * 4;
+                        let i11 = row1 + sx1 * 4;
+                        let iwx = wx as i32;
+                        let wx_inv = 256 - iwx;
+                        let mut rgb = [0i32; 3];
+                        for (ch, channel) in rgb.iter_mut().enumerate() {
+                            let idx = 2 - ch; // BGRA: blue first
+                            let top = bgra[i00 + idx] as i32 * wx_inv
+                                + bgra[i10 + idx] as i32 * iwx;
+                            let bottom = bgra[i01 + idx] as i32 * wx_inv
+                                + bgra[i11 + idx] as i32 * iwx;
+                            *channel = (top * wy_inv + bottom * iwy + (1 << 15)) >> 16;
+                        }
+                        (rgb[0], rgb[1], rgb[2])
+                    };
                     for x in (0..dw).step_by(2) {
-                        let (r0, g0, b0) = sample(x, y);
+                        let (r0, g0, b0) = sample(x);
                         if x + 1 >= dw {
                             let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8)
                                 .clamp(0, 255) as u8;
@@ -1601,7 +1651,7 @@ fn bgra_to_yuy2_into(
                             row[at + 1] = 128;
                             continue;
                         }
-                        let (r1, g1, b1) = sample(x + 1, y);
+                        let (r1, g1, b1) = sample(x + 1);
                         let y0 = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8)
                             .clamp(0, 255) as u8;
                         let y1 = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8)
