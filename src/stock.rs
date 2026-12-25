@@ -784,6 +784,8 @@ pub struct LiveStockProcessor {
     bokeh_spawn: Option<Receiver<Result<BstWorker, String>>>,
     filter_error: Option<String>,
     bokeh_error: Option<String>,
+    meishe: Option<crate::meishe::MeisheClient>,
+    meishe_error: Option<String>,
 }
 
 impl Default for LiveStockProcessor {
@@ -800,6 +802,8 @@ impl LiveStockProcessor {
             bokeh_spawn: None,
             filter_error: None,
             bokeh_error: None,
+            meishe: None,
+            meishe_error: None,
         }
     }
 
@@ -822,6 +826,11 @@ impl LiveStockProcessor {
             self.bokeh_error = None;
         }
         let beauty_active = effects.beauty.is_some();
+        if !beauty_active && self.meishe.is_some() {
+            if let Some(client) = self.meishe.take() {
+                client.stop();
+            }
+        }
         if !effects.denoise && filter_no.is_none() && !effects.bokeh && !beauty_active {
             return false;
         }
@@ -839,7 +848,40 @@ impl LiveStockProcessor {
             changed = true;
         }
         if let Some(beauty) = effects.beauty.as_ref() {
-            beauty.apply_bgra(bgra, width, height);
+            let mut applied = false;
+            // Natural front beauty uses the stock Meishe helper when the
+            // private stock libs/assets are prepared; explicit warm/zrdy
+            // looks keep the clean-room path because Meishe helper currently
+            // only accepts smooth/whiten/rosy.
+            if beauty.filter_mode == 0 {
+                if self.meishe.is_none() && self.meishe_error.is_none() {
+                    if crate::meishe::MeisheClient::available() {
+                        self.meishe = Some(crate::meishe::MeisheClient::new());
+                    } else {
+                        self.meishe_error = Some("stock Meishe libs/assets not prepared".into());
+                    }
+                }
+                if let Some(client) = self.meishe.as_ref() {
+                    match client.process_bgra(
+                        bgra,
+                        width,
+                        height,
+                        beauty.smooth,
+                        beauty.whiten,
+                        beauty.rosy,
+                    ) {
+                        Ok(()) => applied = true,
+                        Err(error) => {
+                            eprintln!("duxcamera live Meishe beauty unavailable: {error}");
+                            self.meishe = None;
+                            self.meishe_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if !applied {
+                beauty.apply_bgra(bgra, width, height);
+            }
             changed = true;
         }
         if filter_no.is_none() && !effects.bokeh {

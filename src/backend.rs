@@ -396,7 +396,7 @@ impl Backend {
                 let (loaded, note) = self.stock.available();
                 let (bst_available, bst_note) = crate::stock::bst_available();
                 Ok(json!({
-                    "beauty_preview": "live-cpu-beauty",
+                    "beauty_preview": "stock Meishe (clean-room fallback)",
                     "stock_libraries": {
                         "loaded": loaded,
                         "direct_load_probed": true,

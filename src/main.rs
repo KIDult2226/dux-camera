@@ -2,6 +2,7 @@ mod audio;
 mod beauty;
 mod backend;
 mod stock;
+mod meishe;
 mod braun_client;
 mod braun_proto;
 mod enc_sys;
