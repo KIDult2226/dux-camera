@@ -236,7 +236,7 @@ struct Stream {
     slots: u32,
     slot_bytes: u32,
     front: bool,
-    shared: Shared,
+    shared: Arc<Shared>,
 }
 
 struct PhotoJob {
@@ -296,6 +296,176 @@ impl Client {
     }
 }
 
+struct BeautyJob {
+    stream_id: String,
+    width: u32,
+    height: u32,
+    sequence: u64,
+    raw: Vec<u8>,
+    targets: Vec<(Arc<Client>, SystemBeauty)>,
+}
+
+/// Runs the expensive stock Meishe pass off the hardware reader thread.
+/// Latest frame wins: an older pending job is replaced instead of building
+/// latency, and its raw buffer is recycled.
+struct BeautyWorker {
+    pending: Mutex<Option<BeautyJob>>,
+    cv: Condvar,
+    free: Mutex<Vec<Vec<u8>>>,
+    meishe: Arc<meishe::MeisheClient>,
+}
+
+impl BeautyWorker {
+    fn spawn(meishe: Arc<meishe::MeisheClient>) -> Result<Arc<Self>, String> {
+        let worker = Arc::new(Self {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+            free: Mutex::new(Vec::new()),
+            meishe,
+        });
+        let thread_worker = worker.clone();
+        thread::Builder::new()
+            .name("broker-beauty".into())
+            .spawn(move || thread_worker.run())
+            .map_err(|e| format!("spawn beauty worker: {e}"))?;
+        Ok(worker)
+    }
+
+    fn take_buffer(&self, length: usize) -> Vec<u8> {
+        let mut buf = self
+            .free
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop()
+            .unwrap_or_default();
+        buf.clear();
+        buf.resize(length, 0);
+        buf
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        let mut free = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        if free.len() < 2 && buf.capacity() > 0 {
+            buf.clear();
+            free.push(buf);
+        }
+    }
+
+    fn submit(&self, job: BeautyJob) {
+        let old = {
+            let mut guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            guard.replace(job)
+        };
+        self.cv.notify_one();
+        if let Some(old) = old {
+            // A newer frame superseded this job; its clients miss this one
+            // preview frame, matching latest-only preview semantics.
+            self.recycle(old.raw);
+        }
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let job = {
+                let (lock, cv) = (&self.pending, &self.cv);
+                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if let Some(job) = guard.take() {
+                        break job;
+                    }
+                    guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            let BeautyJob {
+                stream_id,
+                width,
+                height,
+                sequence,
+                raw,
+                targets,
+            } = job;
+            let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
+                HashMap::new();
+            for (client, profile) in targets {
+                let key = profile.key();
+                let processed = if let Some(existing) = variants.get(&key) {
+                    existing.clone()
+                } else {
+                    let mut copy = raw.clone();
+                    if let Err(error) = self.meishe.process_bgra(
+                        &mut copy,
+                        width as usize,
+                        height as usize,
+                        profile.smooth,
+                        profile.whiten,
+                        profile.rosy,
+                    ) {
+                        log_meishe_fallback(&error);
+                        profile.apply_bgra(&mut copy, width as usize, height as usize);
+                    }
+                    let bytes = Arc::new(copy);
+                    variants.insert(key, bytes.clone());
+                    bytes
+                };
+                deliver_preview(
+                    &client,
+                    &stream_id,
+                    processed.as_slice(),
+                    width,
+                    height,
+                    sequence,
+                );
+            }
+            self.recycle(raw);
+        }
+    }
+}
+
+fn deliver_preview(
+    client: &Client,
+    stream_id: &str,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    sequence: u64,
+) {
+    let slot_index = {
+        let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.camera.as_deref() != Some(stream_id) {
+            return;
+        }
+        let Some(slots) = inner.slots.as_mut() else {
+            return;
+        };
+        let Some(slot_index) = slots.busy.iter().position(|busy| !busy) else {
+            return;
+        };
+        slots.busy[slot_index] = true;
+        let offset = slot_index * slots.slot_bytes;
+        if !slots.shared.write(offset, data) {
+            slots.busy[slot_index] = false;
+            return;
+        }
+        slot_index
+    };
+    let frame_reply = Reply::Frame {
+        slot: slot_index as u32,
+        width,
+        height,
+        sequence,
+    };
+    if !client.try_send(&frame_reply) {
+        // The client's socket is full; release the slot so a later frame can
+        // reuse it instead of stalling the hardware reader.
+        let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(slots) = inner.slots.as_mut() {
+            if let Some(busy) = slots.busy.get_mut(slot_index) {
+                *busy = false;
+            }
+        }
+    }
+}
+
 struct Broker {
     hw_name: String,
     hw: Hardware,
@@ -303,7 +473,8 @@ struct Broker {
     cv: Condvar,
     config: Mutex<SystemBeauty>,
     config_path: PathBuf,
-    meishe: meishe::MeisheClient,
+    meishe: Arc<meishe::MeisheClient>,
+    beauty: Arc<BeautyWorker>,
     next_client: AtomicU64,
     next_shot: AtomicU32,
 }
@@ -354,6 +525,8 @@ impl Broker {
             .and_then(|value| SystemBeauty::from_json(&value))
             .unwrap_or_default();
         let cameras = braun_client::cameras_from(&hw_name).unwrap_or_default();
+        let meishe = Arc::new(meishe::MeisheClient::new());
+        let beauty = BeautyWorker::spawn(meishe.clone())?;
         let broker = Arc::new(Self {
             hw_name,
             hw,
@@ -369,7 +542,8 @@ impl Broker {
             cv: Condvar::new(),
             config: Mutex::new(config),
             config_path,
-            meishe: meishe::MeisheClient::new(),
+            meishe,
+            beauty,
             next_client: AtomicU64::new(1),
             next_shot: AtomicU32::new(1),
         });
@@ -430,7 +604,6 @@ impl Broker {
     }
 
     fn hardware_reader(self: Arc<Self>) {
-        let mut raw_scratch = Vec::new();
         loop {
             let (bytes, fds) = match braun_proto::recv(self.hw.fd.as_raw_fd(), true) {
                 Ok(Some(pair)) => pair,
@@ -457,7 +630,7 @@ impl Broker {
                     width,
                     height,
                     sequence,
-                } => self.on_frame(slot, width, height, sequence, &mut raw_scratch),
+                } => self.on_frame(slot, width, height, sequence),
                 Reply::Captured(shot) => self.on_captured(shot),
                 Reply::Saved(shot) => self.on_saved(shot),
                 Reply::Failed(shot, error) => self.on_failed(shot, &error),
@@ -523,7 +696,7 @@ impl Broker {
                 slots,
                 slot_bytes,
                 front,
-                shared,
+                shared: Arc::new(shared),
             });
             self.cv.notify_all();
             (id, old)
@@ -705,15 +878,11 @@ impl Broker {
         }
     }
 
-    fn on_frame(
-        &self,
-        slot: u32,
-        width: u32,
-        height: u32,
-        sequence: u64,
-        raw_scratch: &mut Vec<u8>,
-    ) {
-        let (front, stream_id) = {
+    fn on_frame(&self, slot: u32, width: u32, height: u32, sequence: u64) {
+        // Keep the hardware slot pinned until raw fan-out has copied from its
+        // mapping, then release it immediately. The mapping Arc stays alive
+        // even if the stream is replaced while this frame is being delivered.
+        let (shared, slot_bytes, front, stream_id) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(stream) = guard.stream.as_ref() else {
                 drop(guard);
@@ -726,17 +895,19 @@ impl Broker {
                 let _ = self.hw.send(&Request::Release(slot), &[]);
                 return;
             }
-            let offset = slot as usize * stream.slot_bytes as usize;
-            let Some(bytes) = stream.shared.read(offset, length) else {
-                drop(guard);
-                let _ = self.hw.send(&Request::Release(slot), &[]);
-                return;
-            };
-            raw_scratch.resize(length, 0);
-            raw_scratch.copy_from_slice(bytes);
-            (stream.front, stream.id.clone())
+            (
+                stream.shared.clone(),
+                stream.slot_bytes as usize,
+                stream.front,
+                stream.id.clone(),
+            )
         };
-        let _ = self.hw.send(&Request::Release(slot), &[]);
+        let length = width as usize * height as usize * 4;
+        let offset = slot as usize * slot_bytes;
+        let Some(bytes) = shared.read(offset, length) else {
+            let _ = self.hw.send(&Request::Release(slot), &[]);
+            return;
+        };
         let clients: Vec<Arc<Client>> = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -750,11 +921,11 @@ impl Broker {
                 .collect()
         };
         if clients.is_empty() {
+            let _ = self.hw.send(&Request::Release(slot), &[]);
             return;
         }
         let global = *self.config.lock().unwrap_or_else(|p| p.into_inner());
-        let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
-            HashMap::new();
+        let mut beauty_targets: Vec<(Arc<Client>, SystemBeauty)> = Vec::new();
         for client in clients {
             let profile = {
                 let inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -767,71 +938,27 @@ impl Broker {
                     }
                 }
             };
-            let processed: Option<Arc<Vec<u8>>> = if profile.active() {
-                let key = profile.key();
-                let bytes = if let Some(existing) = variants.get(&key) {
-                    existing.clone()
-                } else {
-                    let mut copy = raw_scratch.clone();
-                    if let Err(error) = self.meishe.process_bgra(
-                        &mut copy,
-                        width as usize,
-                        height as usize,
-                        profile.smooth,
-                        profile.whiten,
-                        profile.rosy,
-                    ) {
-                        log_meishe_fallback(&error);
-                        profile.apply_bgra(&mut copy, width as usize, height as usize);
-                    }
-                    let bytes = Arc::new(copy);
-                    variants.insert(key, bytes.clone());
-                    bytes
-                };
-                Some(bytes)
+            if profile.active() {
+                beauty_targets.push((client, profile));
             } else {
-                None
-            };
-            let data: &[u8] = processed
-                .as_deref()
-                .map(|bytes| bytes.as_slice())
-                .unwrap_or(raw_scratch.as_slice());
-            let Some(slot_index) = ({
-                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(slots) = inner.slots.as_mut() else {
-                    continue;
-                };
-                let Some(slot_index) = slots.busy.iter().position(|busy| !busy) else {
-                    continue;
-                };
-                slots.busy[slot_index] = true;
-                let offset = slot_index * slots.slot_bytes;
-                if !slots.shared.write(offset, data) {
-                    slots.busy[slot_index] = false;
-                    None
-                } else {
-                    Some(slot_index)
-                }
-            }) else {
-                continue;
-            };
-            let frame_reply = Reply::Frame {
-                slot: slot_index as u32,
+                // Raw path: one copy from the hardware mapping into the
+                // client's SHM slot; no intermediate raw_scratch copy.
+                deliver_preview(&client, &stream_id, bytes, width, height, sequence);
+            }
+        }
+        if !beauty_targets.is_empty() {
+            let mut raw = self.beauty.take_buffer(length);
+            raw.copy_from_slice(bytes);
+            self.beauty.submit(BeautyJob {
+                stream_id,
                 width,
                 height,
                 sequence,
-            };
-            if !client.try_send(&frame_reply) {
-                // The client's socket is full; release the slot so a later
-                // frame can reuse it instead of stalling the hardware reader.
-                let mut inner = client.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(slots) = inner.slots.as_mut() {
-                    if let Some(busy) = slots.busy.get_mut(slot_index) {
-                        *busy = false;
-                    }
-                }
-            }
+                raw,
+                targets: beauty_targets,
+            });
         }
+        let _ = self.hw.send(&Request::Release(slot), &[]);
     }
 
     fn on_captured(&self, shot: u32) {
@@ -1067,7 +1194,7 @@ impl Broker {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -1107,7 +1234,7 @@ impl Broker {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
             if rc <= 0 {
                 continue;
             }

@@ -551,7 +551,7 @@ fn record_camera(
                         recording_start = Some(Instant::now());
                     }
                     if let (Some(rec), Some(data)) = (recorder.as_ref(), copy) {
-                        rec.try_push(width as usize, height as usize, data);
+                        rec.try_push_owned(width as usize, height as usize, data);
                     }
                 }
                 Reply::Failed(0, error) => return Err(format!("camera failed: {error}")),

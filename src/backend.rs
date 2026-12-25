@@ -156,7 +156,7 @@ fn process_effect_frame(
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
                 {
-                    rec.try_push(job.width as usize, job.height as usize, processed);
+                    rec.try_push_owned(job.width as usize, job.height as usize, processed);
                 }
             }
         }
@@ -415,7 +415,7 @@ impl Backend {
                 }))
             }
             "algo.detect_hdr" => {
-                let (width, height, bgra) = self.ring.snapshot()?;
+                let (width, height, bgra) = self.ring.snapshot_scaled(800)?;
                 let mut result = self.stock.detect_hdr(width, height, &bgra)?;
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert("engine".into(), json!("arcsoft-hdrd"));
@@ -425,7 +425,7 @@ impl Backend {
                 Ok(result)
             }
             "algo.detect_scene" => {
-                let (width, height, bgra) = self.ring.snapshot()?;
+                let (width, height, bgra) = self.ring.snapshot_scaled(800)?;
                 let mut result = crate::stock::bst_scene_bgra(width, height, &bgra)?;
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert("frame_width".into(), json!(width));
@@ -434,7 +434,7 @@ impl Backend {
                 Ok(result)
             }
             "algo.detect_faces" => {
-                let (width, height, bgra) = self.ring.snapshot()?;
+                let (width, height, bgra) = self.ring.snapshot_scaled(800)?;
                 crate::stock::bst_detect_faces_bgra(width, height, &bgra)
             }
             "ui.show" => Ok(json!({"ok": true})),
@@ -1054,8 +1054,6 @@ fn camera_thread(
                     .unwrap_or_else(|p| p.into_inner())
                     .is_some();
                 let publish = ring.publish(width, height, frame);
-                let record_copy = recording.then(|| frame.to_vec());
-                let _ = session.send(&Request::Release(slot), &[]);
                 match publish {
                     Ok(seq) => {
                         mark_preview_ready(
@@ -1066,17 +1064,19 @@ fn camera_thread(
                             height,
                             seq,
                         );
-                        if let Some(bgra) = record_copy {
+                        if recording {
                             if let Some(rec) = recorder
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
                                 .as_ref()
                             {
-                                rec.try_push(width as usize, height as usize, bgra);
+                                rec.try_push_slice(width as usize, height as usize, frame);
                             }
                         }
+                        let _ = session.send(&Request::Release(slot), &[]);
                     }
                     Err(error) => {
+                        let _ = session.send(&Request::Release(slot), &[]);
                         emit_to(
                             &subscribers,
                             "camera.failed",

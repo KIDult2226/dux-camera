@@ -46,9 +46,9 @@ private:
     QTimer *m_timer = nullptr;
     unsigned char *m_mapping = nullptr;
     qsizetype m_mappingSize = 0;
-    std::vector<unsigned char> m_buffer;
     int m_width = 0;
     int m_height = 0;
+    int m_frameSlot = -1;
     quint64 m_uploadedSeq = 0;
     quint64 m_lastSeenSeq = 0;
 };

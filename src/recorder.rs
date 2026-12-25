@@ -18,7 +18,7 @@ use crate::audio::{self, AacEncoder, AudioCapture};
 use crate::beauty::BeautySettings;
 use crate::enc_sys::{Codec, HardwareEncoder};
 use crate::mp4::{AudioConfig, Mp4Summary, Mp4Writer};
-use crate::nv12::bgra_to_nv12;
+use crate::nv12::bgra_to_nv12_into;
 
 enum Message {
     Frame { width: usize, height: usize, bgra: Vec<u8> },
@@ -139,6 +139,7 @@ pub struct Recorder {
     tx: Option<SyncSender<Message>>,
     join: Option<JoinHandle<Result<Mp4Summary, String>>>,
     dropped: Arc<AtomicU64>,
+    buffers: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     pub codec: Codec,
     pub fps: usize,
     pub path: String,
@@ -189,15 +190,18 @@ impl Recorder {
     ) -> Self {
         let (tx, rx) = sync_channel::<Message>(3);
         let dropped = Arc::new(AtomicU64::new(0));
+        let buffers = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let worker_buffers = buffers.clone();
         let path_string = path.to_string_lossy().into_owned();
         let join = thread::Builder::new()
             .name("duxcamera-encoder".into())
-            .spawn(move || worker(rx, path, codec, fps, bitrate, gop, audio, beauty))
+            .spawn(move || worker(rx, worker_buffers, path, codec, fps, bitrate, gop, audio, beauty))
             .expect("spawn hardware recorder thread");
         Self {
             tx: Some(tx),
             join: Some(join),
             dropped,
+            buffers,
             codec,
             fps,
             path: path_string,
@@ -205,9 +209,52 @@ impl Recorder {
         }
     }
 
-    /// Non-blocking handoff: if the encoder worker is behind, the newest
-    /// frame is dropped instead of stalling Braun's preview loop.
-    pub fn try_push(&self, width: usize, height: usize, bgra: Vec<u8>) {
+    fn recycle(&self, mut buf: Vec<u8>) {
+        let mut pool = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        if pool.len() < 3 {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+
+    /// Non-blocking handoff with a reusable buffer: one copy from the camera
+    /// slot into a pooled buffer; the encoder worker recycles it after NV12
+    /// conversion. If the worker is behind, the newest frame is dropped
+    /// instead of stalling Braun's preview loop.
+    pub fn try_push_slice(&self, width: usize, height: usize, bgra: &[u8]) {
+        let Some(tx) = &self.tx else { return };
+        let need = width.saturating_mul(height).saturating_mul(4);
+        if bgra.len() < need || need == 0 {
+            return;
+        }
+        let mut buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop()
+            .unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(&bgra[..need]);
+        match tx.try_send(Message::Frame {
+            width,
+            height,
+            bgra: buf,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(Message::Frame { bgra, .. })) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.recycle(bgra);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Non-blocking handoff when the caller already owns the BGRA buffer
+    /// (the effects worker owns its processed frame).
+    pub fn try_push_owned(&self, width: usize, height: usize, bgra: Vec<u8>) {
         let Some(tx) = &self.tx else { return };
         match tx.try_send(Message::Frame {
             width,
@@ -215,6 +262,10 @@ impl Recorder {
             bgra,
         }) {
             Ok(()) => {}
+            Err(TrySendError::Full(Message::Frame { bgra, .. })) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.recycle(bgra);
+            }
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -263,6 +314,7 @@ impl Drop for Recorder {
 
 fn worker(
     rx: Receiver<Message>,
+    buffers: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     path: PathBuf,
     codec: Codec,
     fps: usize,
@@ -278,7 +330,9 @@ fn worker(
     let mut video_start: Option<Instant> = None;
     let mut frames = 0usize;
     let mut encoded_total: u64 = 0;
-    let mut last_nv12: Option<Vec<u8>> = None;
+    let mut nv12 = Vec::new();
+    let mut last_nv12 = Vec::new();
+    let mut has_last_nv12 = false;
     let mut error: Option<String> = None;
 
     while let Ok(message) = rx.recv() {
@@ -334,7 +388,7 @@ fn worker(
                 if let Some(settings) = beauty.as_ref() {
                     settings.apply_bgra(&mut bgra, width, height);
                 }
-                let (nw, nh, nv12) = bgra_to_nv12(&bgra, width, height);
+                let (nw, nh) = bgra_to_nv12_into(&bgra, width, height, &mut nv12);
                 let enc = encoder.as_mut().expect("encoder initialized");
                 if nw != enc.width || nh != enc.height {
                     error = Some(format!(
@@ -353,11 +407,11 @@ fn worker(
                 // wall-clock time and the AAC edit list. Normally this loop
                 // does not run.
                 let target = ((frame_start.elapsed().as_secs_f64() * fps as f64).floor() as u64) + 1;
-                if let Some(last) = last_nv12.as_deref() {
+                if has_last_nv12 {
                     let max_duplicates = (fps as u64 * 2).max(1);
                     let mut duplicates = 0u64;
                     while encoded_total + 1 < target && duplicates < max_duplicates {
-                        if let Err(e) = encode_nv12(enc, writer_ref, last) {
+                        if let Err(e) = encode_nv12(enc, writer_ref, &last_nv12) {
                             error = Some(e);
                             break;
                         }
@@ -373,8 +427,15 @@ fn worker(
                     continue;
                 }
                 encoded_total += 1;
-                last_nv12 = Some(nv12);
+                std::mem::swap(&mut last_nv12, &mut nv12);
+                has_last_nv12 = true;
                 frames += 1;
+                let mut pool = buffers.lock().unwrap_or_else(|p| p.into_inner());
+                if pool.len() < 3 {
+                    let mut recycled = bgra;
+                    recycled.clear();
+                    pool.push(recycled);
+                }
             }
         }
     }

@@ -15,6 +15,9 @@
 namespace {
 constexpr qint64 kHeaderSize = 4096;
 constexpr quint64 kMagic = 0x314d41435855445fULL;
+constexpr quint32 kSlots = 3;
+constexpr qint64 kSlotBytes = 8 * 1024 * 1024;
+constexpr qint64 kOffSlot = 40;
 
 quint64 loadU64(const unsigned char *p) {
     quint64 v = 0;
@@ -125,20 +128,20 @@ quint64 CameraPreview::readFrameIntoLocked() {
         const quint32 width = loadU32(base + 16);
         const quint32 height = loadU32(base + 20);
         const quint32 stride = loadU32(base + 24);
-        if (width == 0 || height == 0 || width > 4096 || height > 4096)
+        const quint32 slot = loadU32(base + kOffSlot);
+        if (width == 0 || height == 0 || width > 4096 || height > 4096 || slot >= kSlots)
             return 0;
         const quint64 need = static_cast<quint64>(stride) * height;
-        if (stride != width * 4 ||
-            need + static_cast<quint64>(kHeaderSize) > static_cast<quint64>(m_mappingSize))
+        if (stride != width * 4 || need > static_cast<quint64>(kSlotBytes) ||
+            kHeaderSize + static_cast<qint64>(slot) * kSlotBytes + static_cast<qint64>(need) >
+                static_cast<qint64>(m_mappingSize))
             return 0;
-        if (m_buffer.size() < need)
-            m_buffer.resize(static_cast<size_t>(need));
-        std::memcpy(m_buffer.data(), base + kHeaderSize, static_cast<size_t>(need));
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const quint64 seq2 = __atomic_load_n(
             reinterpret_cast<const quint64 *>(base + 8), __ATOMIC_ACQUIRE);
         if (seq1 != seq2)
             continue;
+        m_frameSlot = static_cast<int>(slot);
         m_width = static_cast<int>(width);
         m_height = static_cast<int>(height);
         return seq1;
@@ -193,11 +196,14 @@ QSGNode *CameraPreview::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         }
         if (!(currentSeq != 0 && !(currentSeq & 1) && currentSeq == m_uploadedSeq)) {
             const quint64 seq = readFrameIntoLocked();
-            if (seq != 0 && m_width > 0 && m_height > 0) {
+            if (seq != 0 && m_width > 0 && m_height > 0 && m_frameSlot >= 0) {
                 // Format_RGB32 is BGRA8 on little endian, which QSGPlainTexture
-                // uploads directly into one persistent QRhiTexture without a
-                // per-frame texture allocation or format conversion.
-                QImage image(m_buffer.data(), m_width, m_height, m_width * 4,
+                // uploads directly into one persistent QRhiTexture. The ring
+                // has three slots, so the writer rotates away from the slot
+                // being uploaded instead of overwriting it; no QImage memcpy.
+                unsigned char *pixels = m_mapping + kHeaderSize
+                    + static_cast<qint64>(m_frameSlot) * kSlotBytes;
+                QImage image(pixels, m_width, m_height, m_width * 4,
                              QImage::Format_RGB32);
                 texture->setImage(image);
                 m_uploadedSeq = seq;

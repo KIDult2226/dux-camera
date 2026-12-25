@@ -809,7 +809,7 @@ Singleton {
 
     Timer {
         id: hdrPollTimer
-        interval: 5000
+        interval: 7000
         repeat: true
         running: root.ready && !root.recording
         onTriggered: root.detectHdr()
@@ -823,7 +823,7 @@ Singleton {
 
     Timer {
         id: scenePollTimer
-        interval: 12000
+        interval: 20000
         repeat: true
         running: root.ready && !root.recording
         onTriggered: root.detectScene()
@@ -837,9 +837,9 @@ Singleton {
 
     Timer {
         id: facePollTimer
-        interval: 850
+        interval: 1100
         repeat: true
-        running: root.ready
+        running: root.ready && !root.recording
         onTriggered: root.detectFaces()
     }
 

@@ -415,6 +415,12 @@ pub struct Shared {
 }
 
 unsafe impl Send for Shared {}
+// Shared mappings are read/written under the owning broker/client locks.
+// The hardware frame mapping is only read by the single hardware reader
+// while the slot is held; each client mapping is only written while that
+// client's `inner` lock is held. An `Arc<Shared>` lets the hardware thread
+// read a slot after dropping BrokerState's mutex without copying it first.
+unsafe impl Sync for Shared {}
 
 impl Shared {
     pub fn open(fd: OwnedFd, length: usize) -> io::Result<Self> {

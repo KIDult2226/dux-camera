@@ -8,14 +8,29 @@ fn workers_for(rows: usize) -> usize {
 }
 
 pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize, usize, Vec<u8>) {
+    let mut out = Vec::new();
+    let (width, height) = bgra_to_nv12_into(bgra, src_width, src_height, &mut out);
+    (width, height, out)
+}
+
+/// Converts into a caller-owned NV12 buffer, reusing its allocation between
+/// frames (recording / preview-stock conversion).
+pub fn bgra_to_nv12_into(
+    bgra: &[u8],
+    src_width: usize,
+    src_height: usize,
+    out: &mut Vec<u8>,
+) -> (usize, usize) {
     let width = src_width & !1;
     let height = src_height & !1;
     let stride = src_width * 4;
     let y_len = width * height;
     let uv_len = width * height / 2;
-    let mut out = vec![0u8; y_len + uv_len];
+    let need = y_len + uv_len;
+    out.clear();
+    out.resize(need, 0);
     if width == 0 || height == 0 || bgra.len() < stride * src_height {
-        return (width, height, out);
+        return (width, height);
     }
     let pairs = height / 2;
     let count = workers_for(pairs);
@@ -71,7 +86,7 @@ pub fn bgra_to_nv12(bgra: &[u8], src_width: usize, src_height: usize) -> (usize,
             });
         }
     });
-    (width, height, out)
+    (width, height)
 }
 
 /// NV12 (BT.709 limited range) -> BGRA8888, matching `bgra_to_nv12`.
