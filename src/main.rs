@@ -78,7 +78,7 @@ fn usage() {
          \x20      duxcamera record CAMERA OUTPUT.mp4 [--seconds N] [--codec h264|hevc]\n\
          \x20      duxcamera enc-test OUTPUT.h264 [--frames N]\n\
          \n\
-         Hardware video encode uses the Iris V4L2 encoder (/dev/video16).\n\
+         Hardware video encode uses the auto-detected Iris V4L2 encoder.\n\
          Camera frames and photos come from the installed Braun service."
     );
 }

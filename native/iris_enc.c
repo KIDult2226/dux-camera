@@ -1,7 +1,7 @@
 /*
  * Minimal V4L2 stateful M2M hardware encoder for the Y900 Iris encoder.
  *
- * Verified device: /dev/video16 ("Iris Encoder", iris_driver), NV12 MPLANE
+ * Verified device: Iris Encoder (`qcom-iris-encoder`, iris_driver), NV12 MPLANE
  * input -> H264/HEVC MPLANE output. This uses the kernel's stateful encoder
  * interface directly so the camera does not spawn ffmpeg or GStreamer and does
  * not allocate a software encoder.
@@ -180,6 +180,41 @@ struct dx_enc *dx_enc_open(const char *device, int width, int height, int codec,
                            char *err, size_t errlen) {
     if (!device)
         device = "/dev/video16";
+    /* Callers resolving via encoder_device() pass the real node; keep the
+     * fallback for direct C callers, but scan by QUERYCAP if the default
+     * node is occupied by a VFE video node after IFE980 FD is enabled. */
+    char resolved[64];
+    if (strcmp(device, "/dev/video16") == 0) {
+        int probe = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        struct v4l2_capability cap;
+        int is_iris = 0;
+        if (probe >= 0) {
+            memset(&cap, 0, sizeof(cap));
+            if (xioctl(probe, VIDIOC_QUERYCAP, &cap) == 0 &&
+                strcmp((char *)cap.driver, "iris_driver") == 0 &&
+                strstr((char *)cap.card, "Encoder"))
+                is_iris = 1;
+            close(probe);
+        }
+        if (!is_iris) {
+            for (int i = 0; i < 96; i++) {
+                snprintf(resolved, sizeof(resolved), "/dev/video%d", i);
+                int fd = open(resolved, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                if (fd < 0)
+                    continue;
+                memset(&cap, 0, sizeof(cap));
+                int ok = xioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 &&
+                         strcmp((char *)cap.driver, "iris_driver") == 0 &&
+                         strstr((char *)cap.card, "Encoder");
+                close(fd);
+                if (ok) {
+                    device = resolved;
+                    is_iris = 1;
+                    break;
+                }
+            }
+        }
+    }
     if (width < 128 || height < 128 || (width & 1) || (height & 1) ||
         width > 3840 || height > 2160) {
         set_err(err, errlen, "invalid encoder size %dx%d", width, height);

@@ -1,7 +1,8 @@
 //! Hardware-encoded video recording worker.
 //!
 //! Preview frames arrive from Braun as BGRA, are converted to NV12, pushed
-//! through the V4L2 Iris encoder (`/dev/video16`), and muxed straight into
+//! through the auto-detected Iris V4L2 encoder (sysfs name
+//! `qcom-iris-encoder`; override with DUXCAMERA_ENCODER_DEVICE), and muxed straight into
 //! an MP4 file. No ffmpeg/gstreamer process and no software codec is used.
 
 use std::ffi::c_void;
@@ -499,9 +500,34 @@ fn worker(
 
 pub fn encoder_device() -> String {
     // Keep the device overrideable for tests/other kernels without changing
-    // the default Y900 Iris encoder node.
-    match std::env::var("DUXCAMERA_ENCODER_DEVICE") {
-        Ok(value) if !value.is_empty() => value,
-        _ => "/dev/video16".to_string(),
+    // the default Y900 Iris encoder node.  IFE980 FD adds extra VFE video
+    // nodes, so /dev/videoN numbers are not stable across kernel configs:
+    // find the encoder by its sysfs name instead of hardcoding /dev/video16.
+    if let Ok(value) = std::env::var("DUXCAMERA_ENCODER_DEVICE") {
+        if !value.is_empty() {
+            return value;
+        }
     }
+    let mut candidates = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") {
+        for entry in entries.flatten() {
+            let dev_name = entry.file_name();
+            let name_path = entry.path().join("name");
+            if let Ok(name) = std::fs::read_to_string(name_path) {
+                if name.trim() == "qcom-iris-encoder" {
+                    candidates.push(format!("/dev/{}", dev_name.to_string_lossy()));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|path| {
+        path.rsplit("video")
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(u32::MAX)
+    });
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "/dev/video16".to_string())
 }
