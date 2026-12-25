@@ -98,18 +98,27 @@ pub fn bgra_to_nv12_into(
 /// Odd source dimensions are cropped to even; output stride is `width`.
 pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 4];
-    for px in out.chunks_exact_mut(4) {
-        px[3] = 255;
+    nv12_to_bgra_into(nv12, width, height, &mut out);
+    out
+}
+
+/// NV12 (BT.709 limited range) -> BGRA8888 into a caller-owned slice,
+/// avoiding a full-frame allocation for live stock filter/bokeh.
+pub fn nv12_to_bgra_into(nv12: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let need = width * height * 4;
+    if out.len() < need {
+        return;
     }
+    out[..need].chunks_exact_mut(4).for_each(|px| px[3] = 255);
     let even_w = width & !1;
     let even_h = height & !1;
     if even_w == 0 || even_h == 0 {
-        return out;
+        return;
     }
     let y_len = even_w * even_h;
     let uv_len = y_len / 2;
     if nv12.len() < y_len + uv_len {
-        return out;
+        return;
     }
     let (y_plane, uv_plane) = nv12.split_at(y_len);
     let uv_stride = even_w;
@@ -130,7 +139,6 @@ pub fn nv12_to_bgra(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
             out[o + 2] = r;
         }
     }
-    out
 }
 
 #[inline]

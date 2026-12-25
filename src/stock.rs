@@ -786,6 +786,7 @@ pub struct LiveStockProcessor {
     bokeh_error: Option<String>,
     meishe: Option<crate::meishe::MeisheClient>,
     meishe_error: Option<String>,
+    nv12_buf: Vec<u8>,
 }
 
 impl Default for LiveStockProcessor {
@@ -804,6 +805,7 @@ impl LiveStockProcessor {
             bokeh_error: None,
             meishe: None,
             meishe_error: None,
+            nv12_buf: Vec::new(),
         }
     }
 
@@ -943,7 +945,7 @@ impl LiveStockProcessor {
         if filter_no.is_none() && self.bokeh.is_none() {
             return changed;
         }
-        let (w, h, mut nv12) = crate::nv12::bgra_to_nv12(bgra, width, height);
+        let (w, h) = crate::nv12::bgra_to_nv12_into(bgra, width, height, &mut self.nv12_buf);
         if w != width || h != height {
             return changed;
         }
@@ -951,7 +953,7 @@ impl LiveStockProcessor {
         if effects.bokeh {
             let mut failure = None;
             if let Some(worker) = self.bokeh.as_mut() {
-                match worker.bokeh_frame(&mut nv12, width as u32, height as u32, 50, 0) {
+                match worker.bokeh_frame(&mut self.nv12_buf, width as u32, height as u32, 50, 0) {
                     Ok(applied) => {
                         if applied {
                             changed_stock = true;
@@ -993,7 +995,7 @@ impl LiveStockProcessor {
             let mut failure = None;
             if let Some(worker) = self.filter.as_mut() {
                 match worker.filter_frame(
-                    &mut nv12,
+                    &mut self.nv12_buf,
                     width as u32,
                     height as u32,
                     filter_no,
@@ -1014,10 +1016,7 @@ impl LiveStockProcessor {
             }
         }
         if changed_stock {
-            let out = crate::nv12::nv12_to_bgra(&nv12, width, height);
-            if out.len() == bgra.len() {
-                bgra.copy_from_slice(&out);
-            }
+            crate::nv12::nv12_to_bgra_into(&self.nv12_buf, width, height, bgra);
         }
         changed || changed_stock
     }
