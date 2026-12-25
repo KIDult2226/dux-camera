@@ -552,11 +552,15 @@ Singleton {
             return;
         root.photoBusy = true;
         const bokeh = !root.compareOriginal && root.mode === "portrait" && SettingsData.stockBokeh;
+        const shootMode = (root.mode === "night" || root.sceneId === 8)
+            ? "night"
+            : ((root.hdrClass > 0 || root.hdrScore >= 0.45) ? "hdr" : "auto");
         Backend.call("camera.shoot", {
             "beauty": root.beautyPayload(),
             "bokeh": bokeh,
             "stock_filter": root.compareOriginal ? -1 : SettingsData.stockFilter,
-            "filter_strength": 10
+            "filter_strength": 10,
+            "shoot_mode": shootMode
         }, res => {
             if (res.error) {
                 root.photoBusy = false;

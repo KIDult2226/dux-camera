@@ -55,6 +55,8 @@ struct ActiveCamera {
     /// photos and focus coordinates to canonical sensor orientation.
     front: bool,
     mirror_front: Arc<AtomicBool>,
+    /// Last manual/EV/WB controls plus the requested still shot mode.
+    controls: Mutex<crate::braun_proto::Controls>,
 }
 
 struct ShotJob {
@@ -378,16 +380,22 @@ impl Backend {
                 let exposure_us = param_f32(params, "exposure_us").unwrap_or(0.0).max(0.0);
                 let gain = param_f32(params, "gain").unwrap_or(0.0).max(0.0);
                 let wb_ct = param_f32(params, "wb_ct").unwrap_or(0.0).max(0.0);
-                self.send_request(
-                    &Request::Controls(crate::braun_proto::Controls {
-                        manual,
-                        ev,
-                        exposure_us,
-                        gain,
-                        wb_ct,
-                    }),
-                    &[],
-                )?;
+                let shoot_mode = parse_shoot_mode(params).unwrap_or(0);
+                let controls = crate::braun_proto::Controls {
+                    manual,
+                    ev,
+                    exposure_us,
+                    gain,
+                    wb_ct,
+                    shoot_mode,
+                };
+                {
+                    let guard = self.camera.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(active) = guard.as_ref() {
+                        *active.controls.lock().unwrap_or_else(|p| p.into_inner()) = controls;
+                    }
+                }
+                self.send_request(&Request::Controls(controls), &[])?;
                 Ok(json!({
                     "ok": true,
                     "manual": manual,
@@ -395,6 +403,7 @@ impl Backend {
                     "exposure_us": exposure_us,
                     "gain": gain,
                     "wb_ct": wb_ct,
+                    "shoot_mode": shoot_mode,
                 }))
             }
             "camera.shoot" => self.shoot(params),
@@ -453,6 +462,7 @@ impl Backend {
                     obj.insert("engine".into(), json!("arcsoft-hdrd"));
                     obj.insert("frame_width".into(), json!(width));
                     obj.insert("frame_height".into(), json!(height));
+                    obj.insert("mojito".into(), crate::mojito::hdrd_params(false));
                 }
                 Ok(result)
             }
@@ -464,6 +474,23 @@ impl Backend {
                     obj.insert("frame_height".into(), json!(height));
                 }
                 Ok(result)
+            }
+            "algo.mojito" => {
+                let hdr_class = params
+                    .get("hdr_class")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let hdr_score = param_f32(params, "hdr_score").unwrap_or(0.0) as f64;
+                let scene_id = params
+                    .get("scene_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
+                let iso = param_f32(params, "iso").unwrap_or(800.0);
+                let front = params
+                    .get("front")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(crate::mojito::decision(hdr_class, hdr_score, scene_id, iso, front))
             }
             "algo.detect_faces" => {
                 let (width, height, bgra) = self.ring.snapshot_scaled(800)?;
@@ -554,6 +581,7 @@ impl Backend {
             lens: lens_state,
             front,
             mirror_front: mirror_state,
+            controls: Mutex::new(crate::braun_proto::Controls::default()),
         };
         *self.camera.lock().unwrap_or_else(|p| p.into_inner()) = Some(active);
         match opened_rx.recv_timeout(Duration::from_secs(8)) {
@@ -672,6 +700,22 @@ impl Backend {
                         && !active.mirror_front.load(Ordering::Relaxed),
                 },
             );
+        let shoot_mode = parse_shoot_mode(params);
+        let controls = {
+            let mut current = active.controls.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mode) = shoot_mode {
+                current.shoot_mode = mode;
+            }
+            *current
+        };
+        if shoot_mode.is_some() {
+            braun_proto::send(
+                active.send_socket.as_raw_fd(),
+                &Request::Controls(controls).encode(),
+                &[],
+            )
+            .map_err(|e| format!("send Controls: {e}"))?;
+        }
         braun_proto::send(
             active.send_socket.as_raw_fd(),
             &Request::Shoot(shot, None).encode(),
@@ -795,6 +839,27 @@ impl Backend {
             }
         }
     }
+}
+
+fn parse_shoot_mode(params: &Value) -> Option<u8> {
+    if let Some(mode) = params.get("shoot_mode") {
+        if let Some(text) = mode.as_str() {
+            return match text.to_ascii_lowercase().as_str() {
+                "hdr" => Some(1),
+                "night" => Some(2),
+                "auto" => Some(0),
+                _ => None,
+            };
+        }
+        return mode.as_i64().map(|value| value.clamp(0, 2) as u8);
+    }
+    if params.get("night").and_then(Value::as_bool) == Some(true) {
+        return Some(2);
+    }
+    if params.get("hdr").and_then(Value::as_bool) == Some(true) {
+        return Some(1);
+    }
+    None
 }
 
 /// Focus requests carry a normalized point of the preview (0..1 across and

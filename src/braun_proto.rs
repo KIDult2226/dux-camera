@@ -15,6 +15,9 @@ pub struct Controls {
     pub exposure_us: f32,
     pub gain: f32,
     pub wb_ct: f32,
+    /// 0 auto, 1 HDR (3-frame), 2 night (16-frame); optional trailing byte
+    /// for older braun compatibility.
+    pub shoot_mode: u8,
 }
 
 /// Per-session system beauty override. This request is consumed by the
@@ -145,6 +148,7 @@ impl Request {
                 out.extend_from_slice(&c.exposure_us.to_le_bytes());
                 out.extend_from_slice(&c.gain.to_le_bytes());
                 out.extend_from_slice(&c.wb_ct.to_le_bytes());
+                out.push(c.shoot_mode);
             }
             Request::Configure(c) => {
                 out.push(8);
@@ -180,6 +184,7 @@ impl Request {
                 exposure_us: reader.f32()?,
                 gain: reader.f32()?,
                 wb_ct: reader.f32()?,
+                shoot_mode: reader.take::<1>().map_or(0, |b| b[0]),
             }),
             8 => Request::Configure(BeautyConfig {
                 enabled: reader.take::<1>()?[0] != 0,
