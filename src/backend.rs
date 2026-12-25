@@ -142,6 +142,8 @@ fn process_effect_frame(
             &mut processed,
             &effects_snapshot,
         );
+    } else {
+        live_stock.stop_beauty();
     }
     let recording = recorder
         .lock()

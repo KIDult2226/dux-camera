@@ -809,6 +809,15 @@ impl LiveStockProcessor {
         }
     }
 
+    /// Stop the stock beauty helper as soon as beauty is disabled; the
+    /// helper owns an EGL context and stock model memory, so leaving it
+    /// alive while only the camera is open wastes memory.
+    pub fn stop_beauty(&mut self) {
+        if let Some(client) = self.meishe.take() {
+            client.stop();
+        }
+    }
+
     pub fn apply_bgra(
         &mut self,
         width: usize,
@@ -828,10 +837,8 @@ impl LiveStockProcessor {
             self.bokeh_error = None;
         }
         let beauty_active = effects.beauty.is_some();
-        if !beauty_active && self.meishe.is_some() {
-            if let Some(client) = self.meishe.take() {
-                client.stop();
-            }
+        if !beauty_active {
+            self.stop_beauty();
         }
         if !effects.denoise && filter_no.is_none() && !effects.bokeh && !beauty_active {
             return false;
