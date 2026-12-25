@@ -139,6 +139,122 @@ pub fn bst_available() -> (bool, String) {
     (true, "BST AI 场景、单摄虚化、原厂滤镜已接线（预览/拍照/录像）".into())
 }
 
+struct SceneWorker {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for SceneWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl SceneWorker {
+    fn spawn() -> Result<Self, String> {
+        let helper = bst_helper_path().ok_or_else(|| "duxcamera-bst helper 未安装".to_string())?;
+        let root = StockDetector::root();
+        let libs = StockDetector::libs_dir(&root);
+        let shims = StockDetector::shims_dir(&root);
+        let assets = bst_assets_dir();
+        let library_path = format!(
+            "{}:{}{}",
+            shims.display(),
+            libs.display(),
+            std::env::var("LD_LIBRARY_PATH")
+                .map(|v| format!(":{v}"))
+                .unwrap_or_default()
+        );
+        let preload = format!("{}/liblog.so:/usr/lib/libm.so.6", shims.display());
+        let mut child = Command::new(&helper)
+            .arg("serve-scene")
+            .arg("--lib-dir")
+            .arg(&libs)
+            .arg("--assets-dir")
+            .arg(&assets)
+            .arg("--init-entries")
+            .arg("safe")
+            .env("LD_LIBRARY_PATH", library_path)
+            .env("LD_PRELOAD", preload)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn {} serve-scene: {e}", helper.display()))?;
+        let stdin = child.stdin.take().ok_or("scene helper stdin unavailable")?;
+        let stdout = child.stdout.take().ok_or("scene helper stdout unavailable")?;
+        let mut stdout = BufReader::new(stdout);
+        let mut line = String::new();
+        stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("scene helper ready read: {e}"))?;
+        let ready: Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("scene helper ready json: {e} ({line:?})"))?;
+        if ready.get("ready").and_then(Value::as_bool) != Some(true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("scene helper 初始化失败: {line}"));
+        }
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn detect(&mut self, width: u32, height: u32, nv12: &[u8]) -> Result<i32, String> {
+        let need = width as usize * height as usize * 3 / 2;
+        if width == 0 || height == 0 || nv12.len() < need {
+            return Err("invalid scene frame".into());
+        }
+        self.stdin
+            .write_all(&width.to_le_bytes())
+            .and_then(|_| self.stdin.write_all(&height.to_le_bytes()))
+            .and_then(|_| self.stdin.write_all(&nv12[..need]))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("scene helper write: {e}"))?;
+        let mut response = [0u8; 16];
+        self.stdout
+            .read_exact(&mut response)
+            .map_err(|e| format!("scene helper response: {e}"))?;
+        let ret = i32::from_le_bytes(response[0..4].try_into().unwrap());
+        let scene = i32::from_le_bytes(response[4..8].try_into().unwrap());
+        let rw = u32::from_le_bytes(response[8..12].try_into().unwrap());
+        let rh = u32::from_le_bytes(response[12..16].try_into().unwrap());
+        if ret != 0 {
+            return Err(format!("BST 场景检测失败：ret={ret}"));
+        }
+        if rw != width || rh != height {
+            return Err(format!("scene helper dimensions {rw}x{rh} != {width}x{height}"));
+        }
+        Ok(scene)
+    }
+}
+
+fn scene_worker() -> &'static Mutex<Option<SceneWorker>> {
+    static WORKER: OnceLock<Mutex<Option<SceneWorker>>> = OnceLock::new();
+    WORKER.get_or_init(|| Mutex::new(None))
+}
+
+fn detect_scene_nv12(width: u32, height: u32, nv12: &[u8]) -> Result<i32, String> {
+    let mut guard = scene_worker()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(SceneWorker::spawn()?);
+    }
+    let result = guard
+        .as_mut()
+        .expect("scene helper spawned")
+        .detect(width, height, nv12);
+    if result.is_err() {
+        guard.take();
+    }
+    result
+}
+
 pub fn bst_scene_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, String> {
     if width == 0 || height == 0 || bgra.len() < width as usize * height as usize * 4 {
         return Err("invalid preview frame".into());
@@ -171,32 +287,7 @@ pub fn bst_scene_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Value, Str
     if w == 0 || h == 0 {
         return Err("invalid preview frame".into());
     }
-    let input = temp_path("nv12");
-    std::fs::write(&input, &nv12).map_err(|e| format!("write scene input: {e}"))?;
-    let args = vec![
-        "--width".into(),
-        w.to_string(),
-        "--height".into(),
-        h.to_string(),
-        "--input".into(),
-        input.to_string_lossy().into_owned(),
-        "--frame-type".into(),
-        "0".into(),
-        "--init-entries".into(),
-        "safe".into(),
-    ];
-    let result = run_bst_json("scene", &args, &[]);
-    let _ = std::fs::remove_file(&input);
-    let value = result?;
-    let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
-    let ret = value.get("ret").and_then(Value::as_i64).unwrap_or(-1);
-    if !ok || ret != 0 {
-        return Err(format!(
-            "BST 场景检测失败：{}",
-            value.get("error").and_then(Value::as_str).unwrap_or("process ret != 0")
-        ));
-    }
-    let scene = value.get("scene").and_then(Value::as_i64).unwrap_or(-1);
+    let scene = detect_scene_nv12(w as u32, h as u32, &nv12)? as i64;
     let scene_label = match scene {
         0 => "日出日落",
         1 => "蓝天",

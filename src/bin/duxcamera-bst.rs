@@ -19,6 +19,9 @@
 //!   duxcamera-bst serve-faces --face-cascade assets/face.xml
 //!       (binary protocol on stdin/stdout: u32 w, u32 h, NV12 -> u32 count,
 //!        count * i32 x,y,w,h)
+//!   duxcamera-bst serve-scene --lib-dir DIR --assets-dir DIR
+//!       (binary protocol on stdin/stdout: u32 w, u32 h, NV12 ->
+//!        i32 ret, i32 scene, u32 width, u32 height)
 
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
@@ -969,6 +972,101 @@ fn run_scene(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Persistent scene detector: loads the stock scene graph once and serves
+/// NV21/NV12 frames over the private binary protocol, avoiding a process
+/// spawn, dlopen and config parse on every background scene poll.
+fn run_serve_scene(args: &Args, mut stdout: File) -> Result<(), String> {
+    let lib_dir = PathBuf::from(required(args, "lib-dir")?);
+    let assets_dir = PathBuf::from(required(args, "assets-dir")?);
+    let frame_type = optional_i32(args, "frame-type", 0);
+    let config = args
+        .map
+        .get("config")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| assets_dir.join("bstai/control_param_DSLR_test_encode.txt"));
+    let bstdslr_path = lib_dir.join("libBSTDSLR.so");
+    let bstdslr_handle = open_library(&bstdslr_path)?;
+    if let Some(spec) = args.map.get("init-entries") {
+        run_init_entries(&bstdslr_path, bstdslr_handle, spec)?;
+    }
+    let lib = lib_dir.join("libbst_ai_scene_jni.so");
+    let handle = open_library(&lib)?;
+    let ctor: SceneCtor = unsafe {
+        std::mem::transmute(load_symbol(handle, "_ZN4lcaf14BstAISceneCoreC1Ev")?)
+    };
+    let init: SceneInit = unsafe {
+        std::mem::transmute(load_symbol(handle, "_ZN4lcaf14BstAISceneCore4initEiPKc")?)
+    };
+    let process: SceneProcess = unsafe {
+        std::mem::transmute(load_symbol(
+            handle,
+            "_ZN4lcaf14BstAISceneCore7processENS_16YUVFrameMetadataEiiiPifi",
+        )?)
+    };
+    let mut object = vec![0u64; 0x3b8 / 8];
+    let self_ptr = object.as_mut_ptr().cast::<c_void>();
+    unsafe { ctor(self_ptr) };
+    let config_c = cstring(&config)?;
+    let _ = std::env::set_current_dir(&assets_dir);
+    let init_ret = unsafe { init(self_ptr, frame_type, config_c.as_ptr()) };
+    if init_ret != 0 {
+        return Err(format!("scene init failed: {init_ret}"));
+    }
+    stdout
+        .write_all(b"{\"ready\":true,\"mode\":\"scene\",\"handle\":true}\n")
+        .and_then(|_| stdout.flush())
+        .map_err(|e| format!("write ready: {e}"))?;
+    let mut stdin = io::stdin().lock();
+    let mut frame: Vec<u8> = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        if !read_exact_or_eof(&mut stdin, &mut header)
+            .map_err(|e| format!("scene header: {e}"))?
+        {
+            break;
+        }
+        let width = u32_le_at(&header, 0) as usize;
+        let height = u32_le_at(&header, 4) as usize;
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Err(format!("scene invalid frame {width}x{height}"));
+        }
+        let need = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .map(|bytes| bytes / 2)
+            .ok_or("scene frame size overflow")?;
+        if frame.len() < need {
+            frame.resize(need, 0);
+        }
+        stdin
+            .read_exact(&mut frame[..need])
+            .map_err(|e| format!("scene frame read: {e}"))?;
+        let mut scene: c_int = -1;
+        let y_ptr = frame.as_mut_ptr();
+        let u_ptr = unsafe { y_ptr.add(width * height) };
+        let metadata = YuvFrameMetadata {
+            y: y_ptr,
+            u: u_ptr,
+            pad0: 0,
+            width: width as u32,
+            height: height as u32,
+            stride: width as u32,
+            tail: [0; 24],
+        };
+        let ret = unsafe { process(self_ptr, &metadata, 0, 0, 0, &mut scene, 0, 1.0, 0) };
+        let mut response = [0u8; 16];
+        response[0..4].copy_from_slice(&ret.to_le_bytes());
+        response[4..8].copy_from_slice(&(if ret == 0 { scene } else { -1 }).to_le_bytes());
+        response[8..12].copy_from_slice(&(width as u32).to_le_bytes());
+        response[12..16].copy_from_slice(&(height as u32).to_le_bytes());
+        stdout
+            .write_all(&response)
+            .and_then(|_| stdout.flush())
+            .map_err(|e| format!("scene response: {e}"))?;
+    }
+    Ok(())
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(args) => args,
@@ -999,6 +1097,7 @@ fn main() {
         "serve-filter" => run_serve_filter(&args, serve_proto.take().expect("serve protocol fd")),
         "serve-bokeh" => run_serve_bokeh(&args, serve_proto.take().expect("serve protocol fd")),
         "serve-faces" => run_serve_faces(&args, serve_proto.take().expect("serve protocol fd")),
+        "serve-scene" => run_serve_scene(&args, serve_proto.take().expect("serve protocol fd")),
         other => Err(format!("unknown mode {other}")),
     };
     if let Err(error) = result {
