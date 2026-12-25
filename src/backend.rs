@@ -875,6 +875,7 @@ fn camera_thread(
     let mut opened = false;
     let mut result_sent = false;
     let pending: EffectQueue = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    let live_stock = Arc::new(Mutex::new(LiveStockProcessor::new()));
     let effect_join = {
         let pending = pending.clone();
         let stop_effect = stop.clone();
@@ -884,10 +885,10 @@ fn camera_thread(
         let effects = effects.clone();
         let recorder = recorder.clone();
         let mirror_front = mirror_front.clone();
+        let live_stock = live_stock.clone();
         thread::Builder::new()
             .name("duxcamera-preview-effect".into())
             .spawn(move || {
-                let mut live_stock = LiveStockProcessor::new();
                 loop {
                     let job = {
                         let (lock, cv) = &*pending;
@@ -908,6 +909,7 @@ fn camera_thread(
                     let Some(job) = job else {
                         break;
                     };
+                    let mut stock = live_stock.lock().unwrap_or_else(|p| p.into_inner());
                     process_effect_frame(
                         job,
                         &ring,
@@ -917,7 +919,7 @@ fn camera_thread(
                         &recorder,
                         front,
                         &mirror_front,
-                        &mut live_stock,
+                        &mut stock,
                         &stop_effect,
                     );
                 }
@@ -1051,6 +1053,10 @@ fn camera_thread(
                 }
                 cv.notify_one();
             } else {
+                live_stock
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_beauty();
                 let recording = recorder
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
