@@ -969,6 +969,7 @@ impl LiveStockProcessor {
                         beauty.smooth,
                         beauty.whiten,
                         beauty.rosy,
+                        beauty.warp(),
                     ) {
                         Ok(()) => applied = true,
                         Err(error) => {
@@ -981,6 +982,19 @@ impl LiveStockProcessor {
             }
             if !applied {
                 beauty.apply_bgra(bgra, width, height);
+            }
+            if crate::face_track::apply_warp(
+                bgra,
+                width,
+                height,
+                beauty.eye_size,
+                beauty.face_width,
+                beauty.hairline,
+                beauty.forehead,
+                beauty.jaw,
+                beauty.matte,
+            ) {
+                changed = true;
             }
             changed = true;
         }
@@ -1536,6 +1550,40 @@ pub fn prepare(source_dir: &str, dest_dir: Option<&str>) -> Result<Value, String
             std::fs::copy(&from, assets.join(name))
                 .map_err(|e| format!("copy {}: {e}", from.display()))?;
             files.push(format!("assets/{name}"));
+        }
+    }
+    // Stock Meishe face/beauty package assets live outside the APK in
+    // /system/etc/camera/pandora/meisheEffect. Stage them when a firmware
+    // tree or an explicit path is supplied; they are private and optional.
+    let mut meishe_dirs = Vec::new();
+    if let Some(value) = std::env::var_os("DUXCAMERA_MEISHE_EFFECT_SRC") {
+        if !value.is_empty() {
+            meishe_dirs.push(PathBuf::from(value));
+        }
+    }
+    meishe_dirs.extend([
+        assets_src.join("meisheEffect"),
+        assets_src.join("pandora/meisheEffect"),
+        assets_src.join("etc/camera/pandora/meisheEffect"),
+        assets_src.join("system/etc/camera/pandora/meisheEffect"),
+        src_root.join("meisheEffect"),
+        src_root.join("etc/camera/pandora/meisheEffect"),
+        src_root.join("system/etc/camera/pandora/meisheEffect"),
+    ]);
+    if let Some(dir) = meishe_dirs.into_iter().find(|p| p.is_dir()) {
+        copy_dir_all(&dir, &assets.join("meisheEffect"))?;
+        files.push("assets/meisheEffect/".to_string());
+        for name in [
+            "FA59C257-6E6C-4C4A-B24E-67DF37FA2470.1.warp",
+            "FA59C257-6E6C-4C4A-B24E-67DF37FA2470.lic",
+            "32505-1499-f9d644f6-0649-40ee-bf55-cd5fb2bb30c5.lic",
+        ] {
+            let from = dir.join(name);
+            if from.is_file() {
+                std::fs::copy(&from, assets.join(name))
+                    .map_err(|e| format!("copy {}: {e}", from.display()))?;
+                files.push(format!("assets/{name}"));
+            }
         }
     }
     Ok(json!({

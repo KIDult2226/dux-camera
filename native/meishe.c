@@ -8,7 +8,9 @@
  * Protocol (stdio pipes, little-endian):
  *   ready line: {"ready":true,"engine":"meishe-beauty"}\n
  *   request:  u32 magic(0x4d534845), u32 width, u32 height, u32 len,
- *             f32 smooth, f32 whiten, f32 rosy  + len bytes NV21
+ *             f32 smooth, f32 whiten, f32 rosy,
+ *             f32 reserved[6] (extended beauty fields, ignored by the
+ *             firmware's basic Beauty effect) + len bytes NV21
  *   response: u32 status, u32 len + len bytes NV21 (or error text)
  *
  * The helper keeps the Meishe render core and its GL context alive across
@@ -1049,7 +1051,7 @@ int main(void) {
     unsigned char *inbuf = NULL;
     size_t in_alloc = 0;
     for (;;) {
-        uint32_t hdr[7];
+        uint32_t hdr[13];
         ssize_t first = read(0, hdr, sizeof(hdr));
         if (first == 0) break;
         if (first < 0) { if (errno == EINTR) continue; break; }

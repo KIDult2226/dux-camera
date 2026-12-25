@@ -14,6 +14,10 @@ mod braun_client;
 mod braun_proto;
 #[path = "../beauty.rs"]
 mod beauty;
+#[path = "../face_haar.rs"]
+mod face_haar;
+#[path = "../face_track.rs"]
+mod face_track;
 #[path = "../nv12.rs"]
 mod nv12;
 #[path = "../meishe.rs"]
@@ -49,6 +53,12 @@ struct SystemBeauty {
     warmth: f32,
     saturation: f32,
     mode: u8,
+    eye_size: f32,
+    face_width: f32,
+    hairline: f32,
+    forehead: f32,
+    jaw: f32,
+    matte: f32,
 }
 
 impl Default for SystemBeauty {
@@ -61,6 +71,12 @@ impl Default for SystemBeauty {
             warmth: 0.0,
             saturation: 1.0,
             mode: 0,
+            eye_size: 0.0,
+            face_width: 0.0,
+            hairline: 0.0,
+            forehead: 0.0,
+            jaw: 0.0,
+            matte: 0.0,
         }
     }
 }
@@ -75,6 +91,12 @@ impl SystemBeauty {
             warmth: cfg.warmth.clamp(-1.0, 1.0),
             saturation: cfg.saturation.clamp(0.0, 2.0),
             mode: cfg.mode,
+            eye_size: cfg.eye_size.clamp(0.0, 1.0),
+            face_width: cfg.face_width.clamp(0.0, 1.0),
+            hairline: cfg.hairline.clamp(0.0, 1.0),
+            forehead: cfg.forehead.clamp(0.0, 1.0),
+            jaw: cfg.jaw.clamp(0.0, 1.0),
+            matte: cfg.matte.clamp(0.0, 1.0),
         }
     }
 
@@ -87,6 +109,12 @@ impl SystemBeauty {
             warmth: self.warmth,
             saturation: self.saturation,
             mode: self.mode,
+            eye_size: self.eye_size,
+            face_width: self.face_width,
+            hairline: self.hairline,
+            forehead: self.forehead,
+            jaw: self.jaw,
+            matte: self.matte,
         }
     }
 
@@ -95,19 +123,54 @@ impl SystemBeauty {
             && (self.smooth > 0.001
                 || self.whiten > 0.001
                 || self.rosy > 0.001
-                || self.mode != 0)
+                || self.mode != 0
+                || self.eye_size > 0.001
+                || self.face_width > 0.001
+                || self.hairline > 0.001
+                || self.forehead > 0.001
+                || self.jaw > 0.001
+                || self.matte > 0.001)
     }
 
-    fn key(self) -> (bool, u32, u32, u32, u32, u32, u8) {
+    fn key(self) -> ((bool, u32, u32, u32, u32, u32, u8), (u32, u32, u32, u32, u32, u32)) {
         (
-            self.enabled,
-            self.smooth.to_bits(),
-            self.whiten.to_bits(),
-            self.rosy.to_bits(),
-            self.warmth.to_bits(),
-            self.saturation.to_bits(),
-            self.mode,
+            (
+                self.enabled,
+                self.smooth.to_bits(),
+                self.whiten.to_bits(),
+                self.rosy.to_bits(),
+                self.warmth.to_bits(),
+                self.saturation.to_bits(),
+                self.mode,
+            ),
+            (
+                self.eye_size.to_bits(),
+                self.face_width.to_bits(),
+                self.hairline.to_bits(),
+                self.forehead.to_bits(),
+                self.jaw.to_bits(),
+                self.matte.to_bits(),
+            ),
         )
+    }
+
+    fn warp(self) -> meishe::MeisheWarp {
+        meishe::MeisheWarp {
+            eye_size: self.eye_size,
+            face_width: self.face_width,
+            hairline: self.hairline,
+            forehead: self.forehead,
+            jaw: self.jaw,
+            matte: self.matte,
+        }
+    }
+
+    fn clean_room_active(self) -> bool {
+        self.enabled
+            && (self.smooth > 0.001
+                || self.whiten > 0.001
+                || self.rosy > 0.001
+                || self.mode != 0)
     }
 
     fn from_json(value: &serde_json::Value) -> Option<Self> {
@@ -135,6 +198,12 @@ impl SystemBeauty {
                 .get("mode")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0) as u8,
+            eye_size: number("eye_size", 0.0).clamp(0.0, 100.0) / 100.0,
+            face_width: number("face_width", 0.0).clamp(0.0, 100.0) / 100.0,
+            hairline: number("hairline", 0.0).clamp(0.0, 100.0) / 100.0,
+            forehead: number("forehead", 0.0).clamp(0.0, 100.0) / 100.0,
+            jaw: number("jaw", 0.0).clamp(0.0, 100.0) / 100.0,
+            matte: number("matte", 0.0).clamp(0.0, 100.0) / 100.0,
         })
     }
 
@@ -147,11 +216,17 @@ impl SystemBeauty {
             "warmth": self.warmth,
             "saturation": self.saturation,
             "mode": self.mode,
+            "eye_size": (self.eye_size * 100.0).round(),
+            "face_width": (self.face_width * 100.0).round(),
+            "hairline": (self.hairline * 100.0).round(),
+            "forehead": (self.forehead * 100.0).round(),
+            "jaw": (self.jaw * 100.0).round(),
+            "matte": (self.matte * 100.0).round(),
         })
     }
 
     fn apply_bgra(self, bgra: &mut [u8], width: usize, height: usize) {
-        if !self.active() || width < 2 || height < 2 || bgra.len() < width * height * 4 {
+        if !self.clean_room_active() || width < 2 || height < 2 || bgra.len() < width * height * 4 {
             return;
         }
         beauty::denoise_bgra(bgra, width, height);
@@ -163,6 +238,12 @@ impl SystemBeauty {
             saturation: self.saturation,
             filter_mode: self.mode,
             active: true,
+            eye_size: 0.0,
+            face_width: 0.0,
+            hairline: 0.0,
+            forehead: 0.0,
+            jaw: 0.0,
+            matte: 0.0,
         };
         settings.apply_bgra(bgra, width, height);
     }
@@ -191,6 +272,12 @@ impl SystemBeauty {
             saturation: self.saturation,
             filter_mode: self.mode,
             active: true,
+            eye_size: 0.0,
+            face_width: 0.0,
+            hairline: 0.0,
+            forehead: 0.0,
+            jaw: 0.0,
+            matte: 0.0,
         };
         let result = settings.apply_jpeg_file(&path_string);
         let out = if result.is_ok() {
@@ -367,6 +454,7 @@ impl BeautyWorker {
     }
 
     fn run(self: Arc<Self>) {
+        face_track::warmup();
         loop {
             let job = {
                 let (lock, cv) = (&self.pending, &self.cv);
@@ -386,8 +474,8 @@ impl BeautyWorker {
                 raw,
                 targets,
             } = job;
-            let mut variants: HashMap<(bool, u32, u32, u32, u32, u32, u8), Arc<Vec<u8>>> =
-                HashMap::new();
+            type BeautyKey = ((bool, u32, u32, u32, u32, u32, u8), (u32, u32, u32, u32, u32, u32));
+            let mut variants: HashMap<BeautyKey, Arc<Vec<u8>>> = HashMap::new();
             let first_profile = targets.first().map(|(_, profile)| profile);
             let one_profile = first_profile.is_some_and(|first| {
                 targets
@@ -399,6 +487,7 @@ impl BeautyWorker {
                 // hardware buffer in place instead of cloning ~8 MiB.
                 let profile = first_profile.expect("non-empty targets");
                 let (smooth, whiten, rosy) = (profile.smooth, profile.whiten, profile.rosy);
+                let warp = profile.warp();
                 let mut processed = raw;
                 if let Err(error) = self.meishe.process_bgra(
                     &mut processed,
@@ -407,10 +496,22 @@ impl BeautyWorker {
                     smooth,
                     whiten,
                     rosy,
+                    warp,
                 ) {
                     log_meishe_fallback(&error);
                     profile.apply_bgra(&mut processed, width as usize, height as usize);
                 }
+                face_track::apply_warp(
+                    &mut processed,
+                    width as usize,
+                    height as usize,
+                    profile.eye_size,
+                    profile.face_width,
+                    profile.hairline,
+                    profile.forehead,
+                    profile.jaw,
+                    profile.matte,
+                );
                 for (client, _) in targets {
                     deliver_preview(
                         &client,
@@ -437,10 +538,22 @@ impl BeautyWorker {
                         profile.smooth,
                         profile.whiten,
                         profile.rosy,
+                        profile.warp(),
                     ) {
                         log_meishe_fallback(&error);
                         profile.apply_bgra(&mut copy, width as usize, height as usize);
                     }
+                    face_track::apply_warp(
+                        &mut copy,
+                        width as usize,
+                        height as usize,
+                        profile.eye_size,
+                        profile.face_width,
+                        profile.hairline,
+                        profile.forehead,
+                        profile.jaw,
+                        profile.matte,
+                    );
                     let bytes = Arc::new(copy);
                     variants.insert(key, bytes.clone());
                     bytes
@@ -1063,13 +1176,33 @@ impl Broker {
         let output = if profile.active() {
             match self
                 .meishe
-                .process_jpeg(&bytes, profile.smooth, profile.whiten, profile.rosy)
+                .process_jpeg(
+                    &bytes,
+                    profile.smooth,
+                    profile.whiten,
+                    profile.rosy,
+                    profile.warp(),
+                )
             {
                 Ok(output) => output,
                 Err(meishe_error) => {
                     log_meishe_fallback(&meishe_error);
                     match profile.apply_jpeg(&bytes) {
-                        Ok(output) => output,
+                        Ok(mut output) => {
+                            if let Err(error) = face_track::warp_jpeg(
+                                &mut output,
+                                profile.eye_size,
+                                profile.face_width,
+                                profile.hairline,
+                                profile.forehead,
+                                profile.jaw,
+                                profile.matte,
+                            ) {
+                                client.send(&Reply::Failed(client_shot, error), &[]);
+                                return;
+                            }
+                            output
+                        }
                         Err(error) => {
                             client.send(&Reply::Failed(client_shot, error), &[]);
                             return;

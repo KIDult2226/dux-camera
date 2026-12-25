@@ -1,5 +1,7 @@
 mod audio;
 mod beauty;
+mod face_haar;
+mod face_track;
 mod backend;
 mod stock;
 mod meishe;

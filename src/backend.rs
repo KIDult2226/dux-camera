@@ -1292,6 +1292,7 @@ fn handle_reply(
                                         settings.smooth,
                                         settings.whiten,
                                         settings.rosy,
+                                        settings.warp(),
                                     ) {
                                         Ok(out) => match std::fs::write(&path_string, out) {
                                             Ok(()) => applied = true,
@@ -1310,6 +1311,7 @@ fn handle_reply(
                                 ),
                             }
                         }
+                        let needs_warp_fallback = !applied;
                         if !applied {
                             if let Err(error) = settings.apply_jpeg_file(&path_string) {
                                 emit_to(
@@ -1318,6 +1320,52 @@ fn handle_reply(
                                     json!({"shot": shot, "error": error}),
                                 );
                                 return;
+                            }
+                            applied = true;
+                        }
+                        if needs_warp_fallback
+                            && (settings.eye_size > 0.001
+                                || settings.face_width > 0.001
+                                || settings.hairline > 0.001
+                                || settings.forehead > 0.001
+                                || settings.jaw > 0.001
+                                || settings.matte > 0.001)
+                        {
+                            match std::fs::read(&path_string) {
+                                Ok(mut bytes) => {
+                                    if let Err(error) = crate::face_track::warp_jpeg(
+                                        &mut bytes,
+                                        settings.eye_size,
+                                        settings.face_width,
+                                        settings.hairline,
+                                        settings.forehead,
+                                        settings.jaw,
+                                        settings.matte,
+                                    ) {
+                                        emit_to(
+                                            &subs,
+                                            "photo.failed",
+                                            json!({"shot": shot, "error": error.to_string()}),
+                                        );
+                                        return;
+                                    }
+                                    if let Err(error) = std::fs::write(&path_string, bytes) {
+                                        emit_to(
+                                            &subs,
+                                            "photo.failed",
+                                            json!({"shot": shot, "error": error.to_string()}),
+                                        );
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    emit_to(
+                                        &subs,
+                                        "photo.failed",
+                                        json!({"shot": shot, "error": error.to_string()}),
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }

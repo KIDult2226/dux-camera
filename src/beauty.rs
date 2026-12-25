@@ -22,6 +22,21 @@ extern "C" {
         mode: c_int,
     );
     fn dx_denoise_bgra(bgra: *mut u8, width: c_int, height: c_int);
+    fn dx_beauty_shape_bgra(
+        bgra: *mut u8,
+        width: c_int,
+        height: c_int,
+        face_x: c_int,
+        face_y: c_int,
+        face_w: c_int,
+        face_h: c_int,
+        eye_size: f32,
+        face_width: f32,
+        hairline: f32,
+        forehead: f32,
+        jaw: f32,
+        matte: f32,
+    );
     fn dx_beauty_jpeg_file(
         path: *const c_char,
         smooth: f32,
@@ -273,6 +288,54 @@ pub fn nv21_to_jpeg_file(
     Ok(())
 }
 
+
+/// Applies the clean-room facial shape / matte fallback. The stock Meishe
+/// engine shipped in this firmware has no face-detection plugin, so its
+/// advanced beauty parameters are unavailable; these effects use the Haar
+/// face box from `face_track` instead.
+#[allow(clippy::too_many_arguments)]
+pub fn shape_bgra(
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    face: Option<(i32, i32, i32, i32)>,
+    eye_size: f32,
+    face_width: f32,
+    hairline: f32,
+    forehead: f32,
+    jaw: f32,
+    matte: f32,
+) -> bool {
+    let active = eye_size > 0.001
+        || face_width > 0.001
+        || hairline > 0.001
+        || forehead > 0.001
+        || jaw > 0.001
+        || matte > 0.001;
+    if !active || width < 2 || height < 2 || bgra.len() < width * height * 4 {
+        return false;
+    }
+    let (fx, fy, fw, fh) = face.unwrap_or((0, 0, 0, 0));
+    unsafe {
+        dx_beauty_shape_bgra(
+            bgra.as_mut_ptr(),
+            width as c_int,
+            height as c_int,
+            fx as c_int,
+            fy as c_int,
+            fw as c_int,
+            fh as c_int,
+            eye_size.clamp(0.0, 1.0),
+            face_width.clamp(0.0, 1.0),
+            hairline.clamp(0.0, 1.0),
+            forehead.clamp(0.0, 1.0),
+            jaw.clamp(0.0, 1.0),
+            matte.clamp(0.0, 1.0),
+        );
+    }
+    true
+}
+
 pub fn denoise_bgra(bgra: &mut [u8], width: usize, height: usize) {
     if width < 2 || height < 2 || bgra.len() < width * height * 4 {
         return;
@@ -291,6 +354,12 @@ pub struct BeautySettings {
     pub saturation: f32,
     pub filter_mode: u8,
     pub active: bool,
+    pub eye_size: f32,
+    pub face_width: f32,
+    pub hairline: f32,
+    pub forehead: f32,
+    pub jaw: f32,
+    pub matte: f32,
 }
 
 impl BeautySettings {
@@ -320,6 +389,19 @@ impl BeautySettings {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0) as f32
             / 100.0;
+        let percent = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0) as f32
+                / 100.0
+        };
+        let eye_size = percent("eye_size").clamp(0.0, 1.0);
+        let face_width = percent("face_width").clamp(0.0, 1.0);
+        let hairline = percent("hairline").clamp(0.0, 1.0);
+        let forehead = percent("forehead").clamp(0.0, 1.0);
+        let jaw = percent("jaw").clamp(0.0, 1.0);
+        let matte = percent("matte").clamp(0.0, 1.0);
         let filter = value
             .get("filter")
             .and_then(serde_json::Value::as_str)
@@ -332,7 +414,16 @@ impl BeautySettings {
             "zrdy" => (2u8, 0.25f32, 1.02f32),
             _ => (0u8, 0.0f32, 1.0f32),
         };
-        let active = smooth > 0.001 || whiten > 0.001 || rosy > 0.001 || filter_mode != 0;
+        let active = smooth > 0.001
+            || whiten > 0.001
+            || rosy > 0.001
+            || filter_mode != 0
+            || eye_size > 0.001
+            || face_width > 0.001
+            || hairline > 0.001
+            || forehead > 0.001
+            || jaw > 0.001
+            || matte > 0.001;
         if !active {
             return None;
         }
@@ -344,7 +435,24 @@ impl BeautySettings {
             saturation,
             filter_mode,
             active: true,
+            eye_size,
+            face_width,
+            hairline,
+            forehead,
+            jaw,
+            matte,
         })
+    }
+
+    pub fn warp(&self) -> crate::meishe::MeisheWarp {
+        crate::meishe::MeisheWarp {
+            eye_size: self.eye_size,
+            face_width: self.face_width,
+            hairline: self.hairline,
+            forehead: self.forehead,
+            jaw: self.jaw,
+            matte: self.matte,
+        }
     }
 
     pub fn apply_bgra(&self, bgra: &mut [u8], width: usize, height: usize) {
@@ -470,6 +578,12 @@ mod tests {
             saturation: 1.0,
             filter_mode: 0,
             active: true,
+            eye_size: 0.0,
+            face_width: 0.0,
+            hairline: 0.0,
+            forehead: 0.0,
+            jaw: 0.0,
+            matte: 0.0,
         };
         for &(b, g, r) in &[(200u8, 80u8, 20u8), (40, 180, 40), (128, 128, 128)] {
             let (w, h) = (8, 8);
@@ -631,4 +745,37 @@ mod tests {
         assert_eq!(back.len(), nv21.len());
         assert!(back.iter().any(|&v| v != 0));
     }
+    #[test]
+    fn shape_bgra_geometry_and_matte_change_pixels() {
+        let (w, h) = (64usize, 64usize);
+        let mut frame = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = if (x / 4 + y / 4) % 2 == 0 { 80u8 } else { 180u8 };
+                frame[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let before = frame.clone();
+        assert!(shape_bgra(
+            &mut frame, w, h, Some((12, 8, 40, 48)), 1.0, 1.0, 0.5, 0.0, 0.5, 0.0,
+        ));
+        assert_ne!(frame, before, "geometry warp must move pixels");
+        assert_eq!(frame[0..4], before[0..4], "warp must not touch the corner");
+        // Bright skin-like colour should be matted down; neutral grey must
+        // stay untouched by the highlight-only matte pass.
+        let mut skin = fill(16, 16, 120, 170, 220);
+        let skin_before = skin.clone();
+        assert!(shape_bgra(
+            &mut skin, 16, 16, None, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ));
+        assert_ne!(skin, skin_before, "matte must reduce skin highlights");
+        let mut grey = fill(16, 16, 200, 200, 200);
+        let grey_before = grey.clone();
+        let _ = shape_bgra(
+            &mut grey, 16, 16, None, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        );
+        assert_eq!(grey, grey_before, "matte must leave neutral grey alone");
+    }
+
 }

@@ -31,6 +31,14 @@ pub struct BeautyConfig {
     pub warmth: f32,
     pub saturation: f32,
     pub mode: u8,
+    /// Stock Meishe Beauty extended controls (0..1); trailing optional
+    /// fields preserve compatibility with older clients.
+    pub eye_size: f32,
+    pub face_width: f32,
+    pub hairline: f32,
+    pub forehead: f32,
+    pub jaw: f32,
+    pub matte: f32,
 }
 
 impl Default for BeautyConfig {
@@ -43,6 +51,12 @@ impl Default for BeautyConfig {
             warmth: 0.0,
             saturation: 1.0,
             mode: 0,
+            eye_size: 0.0,
+            face_width: 0.0,
+            hairline: 0.0,
+            forehead: 0.0,
+            jaw: 0.0,
+            matte: 0.0,
         }
     }
 }
@@ -159,6 +173,12 @@ impl Request {
                 out.extend_from_slice(&c.warmth.to_le_bytes());
                 out.extend_from_slice(&c.saturation.to_le_bytes());
                 out.push(c.mode);
+                out.extend_from_slice(&c.eye_size.to_le_bytes());
+                out.extend_from_slice(&c.face_width.to_le_bytes());
+                out.extend_from_slice(&c.hairline.to_le_bytes());
+                out.extend_from_slice(&c.forehead.to_le_bytes());
+                out.extend_from_slice(&c.jaw.to_le_bytes());
+                out.extend_from_slice(&c.matte.to_le_bytes());
             }
         }
         out
@@ -194,6 +214,12 @@ impl Request {
                 warmth: reader.f32()?,
                 saturation: reader.f32()?,
                 mode: reader.take::<1>()?[0],
+                eye_size: reader.f32().unwrap_or(0.0),
+                face_width: reader.f32().unwrap_or(0.0),
+                hairline: reader.f32().unwrap_or(0.0),
+                forehead: reader.f32().unwrap_or(0.0),
+                jaw: reader.f32().unwrap_or(0.0),
+                matte: reader.f32().unwrap_or(0.0),
             }),
             _ => return None,
         })

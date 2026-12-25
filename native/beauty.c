@@ -384,6 +384,174 @@ void dx_beauty_bgra(uint8_t *bgra, int width, int height, float smooth,
     }
 }
 
+
+static _Thread_local uint8_t *shape_src = NULL;
+static _Thread_local size_t shape_src_capacity = 0;
+
+static uint8_t *ensure_shape_src(size_t bytes) {
+    if (bytes > shape_src_capacity) {
+        uint8_t *next = (uint8_t *)realloc(shape_src, bytes);
+        if (!next)
+            return NULL;
+        shape_src = next;
+        shape_src_capacity = bytes;
+    }
+    return shape_src;
+}
+
+static inline void sample_bgra(const uint8_t *src, int w, int h, float fx,
+                               float fy, uint8_t *out) {
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    int x0 = (int)fx, y0 = (int)fy;
+    int x1 = x0 + 1 < w ? x0 + 1 : x0;
+    int y1 = y0 + 1 < h ? y0 + 1 : y0;
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    const uint8_t *p00 = src + ((size_t)y0 * (size_t)w + (size_t)x0) * 4;
+    const uint8_t *p10 = src + ((size_t)y0 * (size_t)w + (size_t)x1) * 4;
+    const uint8_t *p01 = src + ((size_t)y1 * (size_t)w + (size_t)x0) * 4;
+    const uint8_t *p11 = src + ((size_t)y1 * (size_t)w + (size_t)x1) * 4;
+    const float w00 = (1.0f - tx) * (1.0f - ty);
+    const float w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty;
+    const float w11 = tx * ty;
+    for (int c = 0; c < 4; ++c) {
+        float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+        out[c] = (uint8_t)(v + 0.5f);
+    }
+}
+
+/// Clean-room fallback for the system front-camera extended beauty controls.
+/// The stock libNvEffectSdkCore.so in this firmware has its human-detection
+/// entry points stubbed and its "Beauty" effect only exposes the basic
+/// Strength/Whitening/Reddening parameters, so the geometry controls are
+/// implemented here from the Haar face box: eye enlargement, slim face,
+/// hairline/forehead and jaw shaping, plus matte highlight control.
+void dx_beauty_shape_bgra(uint8_t *bgra, int width, int height,
+                          int face_x, int face_y, int face_w, int face_h,
+                          float eye_size, float face_width, float hairline,
+                          float forehead, float jaw, float matte) {
+    if (!bgra || width <= 0 || height <= 0)
+        return;
+    const size_t w = (size_t)width;
+    const size_t h = (size_t)height;
+    const size_t bytes = w * h * 4;
+    const int geometry = (face_w > 2 && face_h > 2) &&
+        (eye_size > 0.001f || face_width > 0.001f || hairline > 0.001f ||
+         forehead > 0.001f || jaw > 0.001f);
+    if (geometry) {
+        uint8_t *src = ensure_shape_src(bytes);
+        if (!src)
+            return;
+        memcpy(src, bgra, bytes);
+        const float fw = (float)face_w, fh = (float)face_h;
+        const float fx = (float)face_x, fy = (float)face_y;
+        const float cx = fx + fw * 0.5f;
+        const float cy = fy + fh * 0.5f;
+        const float left_eye_x = fx + fw * 0.31f;
+        const float right_eye_x = fx + fw * 0.69f;
+        const float eye_y = fy + fh * 0.38f;
+        const float eye_r = fw * 0.16f;
+        const float eye_r2 = eye_r * eye_r;
+        const int pad_x = (int)(fw * 0.35f) + 2;
+        const int pad_y = (int)(fh * 0.25f) + 2;
+        int x0 = face_x - pad_x, x1 = face_x + face_w + pad_x;
+        int y0 = face_y - pad_y, y1 = face_y + face_h + pad_y;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > width) x1 = width;
+        if (y1 > height) y1 = height;
+        const float eye_k = 0.22f * eye_size;
+        const float slim_k = 0.16f * face_width + 0.06f * jaw;
+        const float hair_k = 0.075f * fh * hairline;
+        const float fore_k = 0.05f * fh * forehead;
+        for (int y = y0; y < y1; ++y) {
+            uint8_t *row = bgra + (size_t)y * w * 4;
+            const float ty = ((float)y - fy) / fh;
+            for (int x = x0; x < x1; ++x) {
+                float sx = (float)x;
+                float sy = (float)y;
+                const float tx = ((float)x - fx) / fw;
+                // Slim face / jaw: sample farther from the vertical centre
+                // around the cheeks, fading out at the box boundary.
+                if (slim_k > 0.0001f && tx > -0.15f && tx < 1.15f &&
+                    ty > 0.12f && ty < 1.12f) {
+                    const float wx = 1.0f - smoothstepf(0.35f, 0.72f, fabsf(tx - 0.5f));
+                    const float wy = smoothstepf(0.08f, 0.30f, ty) * (1.0f - smoothstepf(0.95f, 1.12f, ty));
+                    const float lower = 0.55f + 0.45f * smoothstepf(0.55f, 0.92f, ty);
+                    const float dx = sx - cx;
+                    sx = cx + dx * (1.0f + slim_k * wx * wy * lower);
+                }
+                // Forehead/hairline vertical shift.
+                if (hair_k > 0.0001f || fore_k > 0.0001f) {
+                    const float wx = 1.0f - smoothstepf(0.20f, 0.45f, fabsf(tx - 0.5f));
+                    const float wy = 1.0f - smoothstepf(0.10f, 0.42f, ty);
+                    sy -= (hair_k + fore_k) * wx * wy;
+                }
+                // Enlarge both eyes with a smooth radial magnifier.
+                if (eye_k > 0.0001f) {
+                    for (int e = 0; e < 2; ++e) {
+                        const float ex = e == 0 ? left_eye_x : right_eye_x;
+                        const float dx = sx - ex, dy0 = sy - eye_y;
+                        const float d2 = dx * dx + dy0 * dy0;
+                        if (d2 < eye_r2) {
+                            const float f = 1.0f - smoothstepf(0.0f, 1.0f, sqrtf(d2) / eye_r);
+                            const float scale = 1.0f - eye_k * f;
+                            sx = ex + dx * scale;
+                            sy = eye_y + dy0 * scale;
+                        }
+                    }
+                }
+                if (sx != (float)x || sy != (float)y) {
+                    uint8_t px[4];
+                    sample_bgra(src, width, height, sx, sy, px);
+                    memcpy(row + (size_t)x * 4, px, 4);
+                }
+            }
+        }
+        (void)cy;
+    }
+    if (matte > 0.001f) {
+        for (size_t y = 0; y < h; ++y) {
+            uint8_t *row = bgra + y * w * 4;
+            for (size_t x = 0; x < w; ++x) {
+                uint8_t *px = row + x * 4;
+                const int bi = px[0], gi = px[1], ri = px[2];
+                const int yi = (54 * ri + 183 * gi + 19 * bi) >> 8;
+                if (!(ri > gi && gi > bi && yi > 8 && bi + 14 < yi))
+                    continue;
+                float r = ri * (1.0f / 255.0f);
+                float g = gi * (1.0f / 255.0f);
+                float b = bi * (1.0f / 255.0f);
+                float m = skin_mask(r, g, b);
+                if (m < 0.0001f)
+                    continue;
+                float l = luma(r, g, b);
+                float spec = smoothstepf(0.58f, 0.90f, l) * m * matte * 0.55f;
+                if (spec < 0.0001f)
+                    continue;
+                // Pull specular highlights toward a matte skin luminance and
+                // reduce their chroma instead of blurring edges.
+                float target = l - (l - 0.58f) * spec;
+                float factor = target / (l > 0.001f ? l : 0.001f);
+                r *= factor;
+                g *= factor;
+                b *= factor;
+                float gray = luma(r, g, b);
+                r = gray + (r - gray) * (1.0f - spec * 0.35f);
+                g = gray + (g - gray) * (1.0f - spec * 0.35f);
+                b = gray + (b - gray) * (1.0f - spec * 0.35f);
+                px[2] = (uint8_t)(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[1] = (uint8_t)(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[0] = (uint8_t)(clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[3] = 255;
+            }
+        }
+    }
+}
+
 static void set_err(char *err, size_t err_len, const char *what, const char *detail) {
     if (err && err_len)
         snprintf(err, err_len, "%s: %s", what, detail ? detail : "unknown");

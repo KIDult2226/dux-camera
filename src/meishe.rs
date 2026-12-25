@@ -15,6 +15,19 @@ use crate::nv12;
 
 const MAGIC: u32 = 0x4d534845;
 
+/// Extended stock Meishe Beauty controls (0..1). Legacy callers pass
+/// `Default` (all off), keeping the previous Strength/Whitening/Reddening
+/// behavior unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MeisheWarp {
+    pub eye_size: f32,
+    pub face_width: f32,
+    pub hairline: f32,
+    pub forehead: f32,
+    pub jaw: f32,
+    pub matte: f32,
+}
+
 struct Helper {
     child: Child,
     stdin: ChildStdin,
@@ -34,6 +47,7 @@ impl Helper {
         smooth: f32,
         whiten: f32,
         rosy: f32,
+        warp: MeisheWarp,
     ) -> Result<(), String> {
         if width < 2 || height < 2 || width > 8192 || height > 8192 {
             return Err("invalid Meishe frame dimensions".into());
@@ -44,7 +58,7 @@ impl Helper {
         if nv21.len() < need {
             return Err("short NV21 frame".into());
         }
-        let mut header = [0u8; 28];
+        let mut header = [0u8; 52];
         header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
         header[4..8].copy_from_slice(&(w as u32).to_le_bytes());
         header[8..12].copy_from_slice(&(h as u32).to_le_bytes());
@@ -52,6 +66,12 @@ impl Helper {
         header[16..20].copy_from_slice(&smooth.clamp(0.0, 1.0).to_le_bytes());
         header[20..24].copy_from_slice(&whiten.clamp(0.0, 1.0).to_le_bytes());
         header[24..28].copy_from_slice(&rosy.clamp(0.0, 1.0).to_le_bytes());
+        header[28..32].copy_from_slice(&warp.eye_size.clamp(0.0, 1.0).to_le_bytes());
+        header[32..36].copy_from_slice(&warp.face_width.clamp(0.0, 1.0).to_le_bytes());
+        header[36..40].copy_from_slice(&warp.hairline.clamp(0.0, 1.0).to_le_bytes());
+        header[40..44].copy_from_slice(&warp.forehead.clamp(0.0, 1.0).to_le_bytes());
+        header[44..48].copy_from_slice(&warp.jaw.clamp(0.0, 1.0).to_le_bytes());
+        header[48..52].copy_from_slice(&warp.matte.clamp(0.0, 1.0).to_le_bytes());
         self.stdin
             .write_all(&header)
             .and_then(|_| self.stdin.write_all(&nv21[..need]))
@@ -94,6 +114,7 @@ impl Helper {
         smooth: f32,
         whiten: f32,
         rosy: f32,
+        warp: MeisheWarp,
     ) -> Result<(), String> {
         if width < 2 || height < 2 || bgra.len() < width * height * 4 {
             return Err("invalid BGRA frame for Meishe".into());
@@ -103,7 +124,7 @@ impl Helper {
         let result = if w < 2 || h < 2 {
             Err("invalid Meishe crop".into())
         } else {
-            match self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy) {
+            match self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy, warp) {
                 Ok(()) => {
                     nv12::nv21_to_bgra_bt601_into(&nv21, w, h, bgra);
                     Ok(())
@@ -274,8 +295,11 @@ impl MeisheClient {
         smooth: f32,
         whiten: f32,
         rosy: f32,
+        warp: MeisheWarp,
     ) -> Result<(), String> {
-        self.with_helper(|helper| helper.process_nv21(width, height, nv21, smooth, whiten, rosy))
+        self.with_helper(|helper| {
+            helper.process_nv21(width, height, nv21, smooth, whiten, rosy, warp)
+        })
     }
 
     pub fn process_bgra(
@@ -286,9 +310,10 @@ impl MeisheClient {
         smooth: f32,
         whiten: f32,
         rosy: f32,
+        warp: MeisheWarp,
     ) -> Result<(), String> {
         self.with_helper(|helper| {
-            helper.process_bgra(bgra, width, height, smooth, whiten, rosy)
+            helper.process_bgra(bgra, width, height, smooth, whiten, rosy, warp)
         })
     }
 
@@ -298,9 +323,34 @@ impl MeisheClient {
         smooth: f32,
         whiten: f32,
         rosy: f32,
+        warp: MeisheWarp,
     ) -> Result<Vec<u8>, String> {
         let (w, h, mut nv21) = beauty::jpeg_to_nv21_mem(bytes)?;
-        self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy)?;
+        self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy, warp)?;
+        if warp.eye_size > 0.001
+            || warp.face_width > 0.001
+            || warp.hairline > 0.001
+            || warp.forehead > 0.001
+            || warp.jaw > 0.001
+            || warp.matte > 0.001
+        {
+            let mut bgra = vec![0u8; w * h * 4];
+            nv12::nv21_to_bgra_bt601_into(&nv21, w, h, &mut bgra);
+            crate::face_track::apply_warp(
+                &mut bgra,
+                w,
+                h,
+                warp.eye_size,
+                warp.face_width,
+                warp.hairline,
+                warp.forehead,
+                warp.jaw,
+                warp.matte,
+            );
+            let mut warped = Vec::new();
+            nv12::bgra_to_nv21_bt601_into(&bgra, w, h, &mut warped);
+            nv21 = warped;
+        }
         beauty::nv21_to_jpeg_mem(&nv21, w, h, 95)
     }
 }
