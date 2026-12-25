@@ -1010,15 +1010,36 @@ static int hw_jpeg_encode(const unsigned char *src, size_t src_len,
     if (ymap == MAP_FAILED || uvmap == MAP_FAILED || cmap == MAP_FAILED)
         goto cleanup;
 
-    /* Copy Y and interleaved UV/VU planes, honouring the hardware stride. */
+    /*
+     * Our NV12/NV21 buffers carry limited-range BT.601 camera/JPEG YCbCr
+     * (Y 16..235, chroma 16..240), while the hardware JPEG engine embeds
+     * the supplied Y/Cb/Cr bytes directly into a full-range JFIF stream.
+     * Expand through LUTs while copying into the MMAP planes so decoded
+     * colours match the libjpeg-turbo fallback path.
+     */
+    unsigned char y_lut[256], c_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        int yn = (i - 16) * 255;
+        int y = yn >= 0 ? (yn + 109) / 219 : (yn - 109) / 219;
+        y_lut[i] = (unsigned char)(y < 0 ? 0 : (y > 255 ? 255 : y));
+        int cn = (i - 128) * 255;
+        int c = 128 + (cn >= 0 ? (cn + 112) / 224 : (cn - 112) / 224);
+        c_lut[i] = (unsigned char)(c < 0 ? 0 : (c > 255 ? 255 : c));
+    }
     const unsigned char *src_y = src;
     const unsigned char *src_uv = src + (size_t)width * (size_t)height;
-    for (int row = 0; row < height; ++row)
-        memcpy((unsigned char *)ymap + (size_t)row * ybpl,
-               src_y + (size_t)row * (size_t)width, (size_t)width);
-    for (int row = 0; row < height / 2; ++row)
-        memcpy((unsigned char *)uvmap + (size_t)row * uvbpl,
-               src_uv + (size_t)row * (size_t)width, (size_t)width);
+    for (int row = 0; row < height; ++row) {
+        unsigned char *dst = (unsigned char *)ymap + (size_t)row * ybpl;
+        const unsigned char *in = src_y + (size_t)row * (size_t)width;
+        for (int col = 0; col < width; ++col)
+            dst[col] = y_lut[in[col]];
+    }
+    for (int row = 0; row < height / 2; ++row) {
+        unsigned char *dst = (unsigned char *)uvmap + (size_t)row * uvbpl;
+        const unsigned char *in = src_uv + (size_t)row * (size_t)width;
+        for (int col = 0; col < width; ++col)
+            dst[col] = c_lut[in[col]];
+    }
 
     int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     if (hw_jpeg_ioctl(fd, VIDIOC_STREAMON, &type) != 0)
