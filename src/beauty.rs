@@ -2,7 +2,7 @@
 //! JPEG files are decoded/encoded with libjpeg-turbo; video BGRA frames are
 //! filtered in place before NV12 conversion and Iris encoding.
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_void, CString};
 
 extern "C" {
     fn dx_flip_jpeg_file(
@@ -67,6 +67,28 @@ extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    fn dx_jpeg_to_nv21_mem(
+        jpg: *const u8,
+        jpg_len: usize,
+        out_nv21: *mut *mut u8,
+        out_len: *mut usize,
+        out_width: *mut c_int,
+        out_height: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn dx_nv21_to_jpeg_mem(
+        nv21: *const u8,
+        nv21_len: usize,
+        width: c_int,
+        height: c_int,
+        quality: c_int,
+        out_jpeg: *mut *mut u8,
+        out_len: *mut usize,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    fn dx_free_buffer(ptr: *mut c_void);
 }
 
 fn c_error(err: &[c_char; 256]) -> String {
@@ -157,6 +179,71 @@ pub fn jpeg_to_nv21_file(src: &str, dst: &str) -> Result<(usize, usize), String>
         return Err("jpeg_to_nv21: invalid dimensions".into());
     }
     Ok((width as usize, height as usize))
+}
+
+pub fn jpeg_to_nv21_mem(jpg: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len = 0usize;
+    let mut width: c_int = 0;
+    let mut height: c_int = 0;
+    let mut err = [0 as c_char; 256];
+    let rc = unsafe {
+        dx_jpeg_to_nv21_mem(
+            jpg.as_ptr(),
+            jpg.len(),
+            &mut ptr,
+            &mut len,
+            &mut width,
+            &mut height,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 || ptr.is_null() {
+        if !ptr.is_null() {
+            unsafe { dx_free_buffer(ptr.cast()) };
+        }
+        return Err(format!("jpeg_to_nv21_mem: {}", c_error(&err)));
+    }
+    let out = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+    unsafe { dx_free_buffer(ptr.cast()) };
+    if width < 2 || height < 2 {
+        return Err("jpeg_to_nv21_mem: invalid dimensions".into());
+    }
+    Ok((width as usize, height as usize, out))
+}
+
+pub fn nv21_to_jpeg_mem(
+    nv21: &[u8],
+    width: usize,
+    height: usize,
+    quality: i32,
+) -> Result<Vec<u8>, String> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len = 0usize;
+    let mut err = [0 as c_char; 256];
+    let rc = unsafe {
+        dx_nv21_to_jpeg_mem(
+            nv21.as_ptr(),
+            nv21.len(),
+            width as c_int,
+            height as c_int,
+            quality as c_int,
+            &mut ptr,
+            &mut len,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 || ptr.is_null() {
+        if !ptr.is_null() {
+            unsafe { dx_free_buffer(ptr.cast()) };
+        }
+        return Err(format!("nv21_to_jpeg_mem: {}", c_error(&err)));
+    }
+    let out = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+    unsafe { dx_free_buffer(ptr.cast()) };
+    Ok(out)
 }
 
 pub fn nv21_to_jpeg_file(
@@ -523,5 +610,25 @@ mod tests {
                 "blue/red edge bled chroma"
             );
         }
+    }
+
+    #[test]
+    fn jpeg_nv21_memory_roundtrip() {
+        let (w, h) = (16, 12);
+        let mut nv21 = vec![0u8; w * h * 3 / 2];
+        for y in 0..h {
+            for x in 0..w {
+                nv21[y * w + x] = (40 + x * 10 + y * 4) as u8;
+            }
+        }
+        for i in 0..(w * h / 2) {
+            nv21[w * h + i] = 128;
+        }
+        let jpg = nv21_to_jpeg_mem(&nv21, w, h, 90).expect("encode nv21 to jpeg");
+        assert!(jpg.len() > 200 && jpg[0] == 0xff && jpg[1] == 0xd8);
+        let (rw, rh, back) = jpeg_to_nv21_mem(&jpg).expect("decode jpeg to nv21");
+        assert_eq!((rw, rh), (w, h));
+        assert_eq!(back.len(), nv21.len());
+        assert!(back.iter().any(|&v| v != 0));
     }
 }

@@ -8,15 +8,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::beauty;
 use crate::nv12;
 
 const MAGIC: u32 = 0x4d534845;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct Helper {
     child: Child,
@@ -302,34 +299,9 @@ impl MeisheClient {
         whiten: f32,
         rosy: f32,
     ) -> Result<Vec<u8>, String> {
-        let dir = std::env::temp_dir();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = format!("y900-camera-meishe-{}-{}", std::process::id(), seq);
-        let in_jpg = PathBuf::from(&dir).join(format!("{base}-in.jpg"));
-        let work_nv21 = PathBuf::from(&dir).join(format!("{base}.nv21"));
-        let out_jpg = PathBuf::from(&dir).join(format!("{base}-out.jpg"));
-        let result = (|| -> Result<Vec<u8>, String> {
-            fs::write(&in_jpg, bytes).map_err(|e| format!("write Meishe photo: {e}"))?;
-            let (w, h) = beauty::jpeg_to_nv21_file(
-                &in_jpg.to_string_lossy(),
-                &work_nv21.to_string_lossy(),
-            )?;
-            let mut nv21 = fs::read(&work_nv21).map_err(|e| format!("read Meishe NV21: {e}"))?;
-            self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy)?;
-            fs::write(&work_nv21, &nv21).map_err(|e| format!("write Meishe NV21: {e}"))?;
-            beauty::nv21_to_jpeg_file(
-                &work_nv21.to_string_lossy(),
-                w,
-                h,
-                &out_jpg.to_string_lossy(),
-                95,
-            )?;
-            fs::read(&out_jpg).map_err(|e| format!("read Meishe JPEG: {e}"))
-        })();
-        let _ = fs::remove_file(&in_jpg);
-        let _ = fs::remove_file(&work_nv21);
-        let _ = fs::remove_file(&out_jpg);
-        result
+        let (w, h, mut nv21) = beauty::jpeg_to_nv21_mem(bytes)?;
+        self.process_nv21(w, h, &mut nv21, smooth, whiten, rosy)?;
+        beauty::nv21_to_jpeg_mem(&nv21, w, h, 95)
     }
 }
 

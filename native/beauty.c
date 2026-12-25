@@ -897,6 +897,137 @@ done:
     return result;
 }
 
+void dx_free_buffer(void *ptr) {
+    if (ptr)
+        free(ptr);
+}
+
+int dx_jpeg_to_nv21_mem(const unsigned char *jpg, size_t jpg_len,
+                        unsigned char **out_nv21, size_t *out_len,
+                        int *out_width, int *out_height, char *err,
+                        size_t err_len) {
+    if (!jpg || jpg_len == 0 || !out_nv21 || !out_len || !out_width ||
+        !out_height) {
+        set_err(err, err_len, "jpeg to nv21 mem", "null argument");
+        return -1;
+    }
+    *out_nv21 = NULL;
+    *out_len = 0;
+    *out_width = 0;
+    *out_height = 0;
+    int result = -1;
+    tjhandle dec = tjInitDecompress();
+    unsigned char *bgra = NULL;
+    unsigned char *nv21 = NULL;
+    if (!dec) {
+        set_err(err, err_len, "turbojpeg init", tjGetErrorStr());
+        goto done;
+    }
+    int width = 0, height = 0, subsamp = 0, colorspace = 0;
+    if (tjDecompressHeader3(dec, jpg, (unsigned long)jpg_len, &width, &height,
+                            &subsamp, &colorspace) != 0) {
+        set_err(err, err_len, "jpeg header", tjGetErrorStr2(dec));
+        goto done;
+    }
+    if (width < 2 || height < 2 || (long long)width * height > 100000000LL) {
+        set_err(err, err_len, "jpeg dimensions", "invalid");
+        goto done;
+    }
+    bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
+    if (!bgra) {
+        set_err(err, err_len, "jpeg buffer", "out of memory");
+        goto done;
+    }
+    if (tjDecompress2(dec, jpg, (unsigned long)jpg_len, bgra, width, width * 4,
+                      height, TJPF_BGRA, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "jpeg decode", tjGetErrorStr2(dec));
+        goto done;
+    }
+    int even_width = width & ~1;
+    int even_height = height & ~1;
+    size_t nv21_len = (size_t)even_width * (size_t)even_height * 3 / 2;
+    nv21 = (unsigned char *)malloc(nv21_len);
+    if (!nv21) {
+        set_err(err, err_len, "nv21 buffer", "out of memory");
+        goto done;
+    }
+    bgra_to_nv21_bt601(bgra, width, height, nv21);
+    *out_nv21 = nv21;
+    *out_len = nv21_len;
+    *out_width = even_width;
+    *out_height = even_height;
+    nv21 = NULL;
+    result = 0;
+done:
+    if (nv21)
+        free(nv21);
+    if (bgra)
+        tjFree(bgra);
+    if (dec)
+        tjDestroy(dec);
+    return result;
+}
+
+int dx_nv21_to_jpeg_mem(const unsigned char *nv21, size_t nv21_len, int width,
+                        int height, int quality, unsigned char **out_jpeg,
+                        size_t *out_len, char *err, size_t err_len) {
+    if (!nv21 || !out_jpeg || !out_len || width < 2 || height < 2) {
+        set_err(err, err_len, "nv21 to jpeg mem", "invalid argument");
+        return -1;
+    }
+    *out_jpeg = NULL;
+    *out_len = 0;
+    width &= ~1;
+    height &= ~1;
+    size_t need = (size_t)width * (size_t)height * 3 / 2;
+    if (nv21_len < need) {
+        set_err(err, err_len, "nv21 size", "truncated");
+        return -1;
+    }
+    int result = -1;
+    unsigned char *bgra = NULL;
+    unsigned char *out = NULL;
+    tjhandle enc = tjInitCompress();
+    if (!enc) {
+        set_err(err, err_len, "turbojpeg compress init", tjGetErrorStr());
+        return -1;
+    }
+    bgra = (unsigned char *)tjAlloc((size_t)width * (size_t)height * 4);
+    if (!bgra) {
+        set_err(err, err_len, "jpeg buffer", "out of memory");
+        goto done;
+    }
+    nv21_to_bgra_bt601(nv21, width, height, bgra);
+    unsigned char *tj_out = NULL;
+    unsigned long tj_size = 0;
+    int q = quality < 1 ? 1 : (quality > 100 ? 100 : quality);
+    if (tjCompress2(enc, bgra, width, width * 4, height, TJPF_BGRA, &tj_out,
+                    &tj_size, TJSAMP_420, q, TJFLAG_ACCURATEDCT) != 0) {
+        set_err(err, err_len, "jpeg encode", tjGetErrorStr2(enc));
+        goto done;
+    }
+    out = (unsigned char *)malloc((size_t)tj_size);
+    if (out) {
+        memcpy(out, tj_out, (size_t)tj_size);
+        *out_jpeg = out;
+        *out_len = (size_t)tj_size;
+        out = NULL;
+        result = 0;
+    } else {
+        set_err(err, err_len, "jpeg out buffer", "out of memory");
+    }
+    if (tj_out)
+        tjFree(tj_out);
+done:
+    if (out)
+        free(out);
+    if (bgra)
+        tjFree(bgra);
+    if (enc)
+        tjDestroy(enc);
+    return result;
+}
+
 int dx_beauty_jpeg_file(const char *path, float smooth, float whiten, float rosy,
                         float warmth, float saturation, int mode, char *err,
                         size_t err_len) {

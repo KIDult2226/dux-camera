@@ -1176,13 +1176,49 @@ fn handle_reply(
                         }
                     }
                     if let Some(settings) = beauty.as_ref() {
-                        if let Err(error) = settings.apply_jpeg_file(&path_string) {
-                            emit_to(
-                                &subs,
-                                "photo.failed",
-                                json!({"shot": shot, "error": error}),
-                            );
-                            return;
+                        let mut applied = false;
+                        // Natural front/photo beauty uses stock Meishe in
+                        // memory (no temp files) when libs/assets are ready;
+                        // warm/zrdy looks and unavailable stock libs fall back
+                        // to the clean-room shader bake.
+                        if settings.filter_mode == 0
+                            && crate::meishe::MeisheClient::available()
+                        {
+                            match std::fs::read(&path_string) {
+                                Ok(bytes) => {
+                                    let client = crate::meishe::MeisheClient::new();
+                                    match client.process_jpeg(
+                                        &bytes,
+                                        settings.smooth,
+                                        settings.whiten,
+                                        settings.rosy,
+                                    ) {
+                                        Ok(out) => match std::fs::write(&path_string, out) {
+                                            Ok(()) => applied = true,
+                                            Err(error) => eprintln!(
+                                                "duxcamera photo stock Meishe write failed: {error}"
+                                            ),
+                                        },
+                                        Err(error) => eprintln!(
+                                            "duxcamera photo stock Meishe beauty failed: {error}"
+                                        ),
+                                    }
+                                    client.stop();
+                                }
+                                Err(error) => eprintln!(
+                                    "duxcamera photo stock Meishe read failed: {error}"
+                                ),
+                            }
+                        }
+                        if !applied {
+                            if let Err(error) = settings.apply_jpeg_file(&path_string) {
+                                emit_to(
+                                    &subs,
+                                    "photo.failed",
+                                    json!({"shot": shot, "error": error}),
+                                );
+                                return;
+                            }
                         }
                     }
                     let stock_outcome = if bokeh || stock_filter.is_some() {
