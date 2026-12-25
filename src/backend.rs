@@ -85,6 +85,26 @@ struct PendingFrame {
 }
 
 type EffectQueue = Arc<(Mutex<Option<PendingFrame>>, std::sync::Condvar)>;
+type EffectBuffers = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn acquire_bgra(pool: &EffectBuffers, frame: &[u8]) -> Vec<u8> {
+    let mut buf = pool
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pop()
+        .unwrap_or_default();
+    buf.clear();
+    buf.extend_from_slice(frame);
+    buf
+}
+
+fn recycle_bgra(pool: &EffectBuffers, mut buf: Vec<u8>) {
+    let mut pool = pool.lock().unwrap_or_else(|p| p.into_inner());
+    if pool.len() < 3 {
+        buf.clear();
+        pool.push(buf);
+    }
+}
 
 fn mark_preview_ready(
     preview: &Mutex<PreviewState>,
@@ -127,6 +147,7 @@ fn process_effect_frame(
     front: bool,
     mirror_front: &AtomicBool,
     live_stock: &mut LiveStockProcessor,
+    buffers: &EffectBuffers,
     stop: &AtomicBool,
 ) {
     let effects_snapshot = effects.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -145,6 +166,7 @@ fn process_effect_frame(
     } else {
         live_stock.stop_beauty();
     }
+    let mut consumed_by_recorder = false;
     let recording = recorder
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -158,7 +180,12 @@ fn process_effect_frame(
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
                 {
-                    rec.try_push_owned(job.width as usize, job.height as usize, processed);
+                    rec.try_push_owned(
+                        job.width as usize,
+                        job.height as usize,
+                        std::mem::take(&mut processed),
+                    );
+                    consumed_by_recorder = true;
                 }
             }
         }
@@ -170,6 +197,9 @@ fn process_effect_frame(
             );
             stop.store(true, Ordering::SeqCst);
         }
+    }
+    if !consumed_by_recorder {
+        recycle_bgra(buffers, processed);
     }
 }
 
@@ -876,6 +906,7 @@ fn camera_thread(
     let mut result_sent = false;
     let pending: EffectQueue = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
     let live_stock = Arc::new(Mutex::new(LiveStockProcessor::new()));
+    let effect_buffers: EffectBuffers = Arc::new(Mutex::new(Vec::new()));
     let effect_join = {
         let pending = pending.clone();
         let stop_effect = stop.clone();
@@ -886,6 +917,7 @@ fn camera_thread(
         let recorder = recorder.clone();
         let mirror_front = mirror_front.clone();
         let live_stock = live_stock.clone();
+        let effect_buffers = effect_buffers.clone();
         thread::Builder::new()
             .name("duxcamera-preview-effect".into())
             .spawn(move || {
@@ -920,6 +952,7 @@ fn camera_thread(
                         front,
                         &mirror_front,
                         &mut stock,
+                        &effect_buffers,
                         &stop_effect,
                     );
                 }
@@ -1040,17 +1073,19 @@ fn camera_thread(
                 .active();
             let unmirror = front && !mirror_front.load(Ordering::Relaxed);
             if effects_active || unmirror {
-                let bgra = frame.to_vec();
+                let bgra = acquire_bgra(&effect_buffers, frame);
                 let _ = session.send(&Request::Release(slot), &[]);
                 let (lock, cv) = &*pending;
-                {
-                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    *guard = Some(PendingFrame {
-                        width,
-                        height,
-                        bgra,
-                    });
+                let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(old) = guard.take() {
+                    recycle_bgra(&effect_buffers, old.bgra);
                 }
+                *guard = Some(PendingFrame {
+                    width,
+                    height,
+                    bgra,
+                });
+                drop(guard);
                 cv.notify_one();
             } else {
                 live_stock
