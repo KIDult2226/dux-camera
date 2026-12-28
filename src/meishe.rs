@@ -28,6 +28,58 @@ pub struct MeisheWarp {
     pub matte: f32,
 }
 
+fn pad_nv21_width(src: &[u8], w: usize, h: usize, pw: usize, dst: &mut Vec<u8>) {
+    let y_len = w * h;
+    let py_len = pw * h;
+    let pneed = py_len + py_len / 2;
+    if dst.len() != pneed {
+        dst.resize(pneed, 0);
+    }
+    for y in 0..h {
+        let srow = &src[y * w..y * w + w];
+        let drow = &mut dst[y * pw..y * pw + pw];
+        drow[..w].copy_from_slice(srow);
+        let fill = srow[w - 1];
+        drow[w..pw].fill(fill);
+    }
+    let uv_h = h / 2;
+    let suv = &src[y_len..];
+    let duv = &mut dst[py_len..];
+    for y in 0..uv_h {
+        let srow = &suv[y * w..y * w + w];
+        let drow = &mut duv[y * pw..y * pw + pw];
+        drow[..w].copy_from_slice(srow);
+        let v_fill = srow[w - 2];
+        let u_fill = srow[w - 1];
+        for x in (w..pw).step_by(2) {
+            drow[x] = v_fill;
+            drow[x + 1] = u_fill;
+        }
+    }
+}
+
+fn unpad_nv21_width(src: &[u8], pw: usize, h: usize, w: usize, dst: &mut Vec<u8>) {
+    let y_len = w * h;
+    let py_len = pw * h;
+    let need = y_len + y_len / 2;
+    if dst.len() != need {
+        dst.resize(need, 0);
+    }
+    for y in 0..h {
+        let srow = &src[y * pw..y * pw + w];
+        let drow = &mut dst[y * w..y * w + w];
+        drow.copy_from_slice(srow);
+    }
+    let uv_h = h / 2;
+    let suv = &src[py_len..];
+    let duv = &mut dst[y_len..];
+    for y in 0..uv_h {
+        let srow = &suv[y * pw..y * pw + w];
+        let drow = &mut duv[y * w..y * w + w];
+        drow.copy_from_slice(srow);
+    }
+}
+
 struct Helper {
     child: Child,
     stdin: ChildStdin,
@@ -36,6 +88,9 @@ struct Helper {
     /// one frame at a time so one scratch buffer avoids per-frame allocation
     /// and zero-fill of ~3-8 MiB.
     nv21: Vec<u8>,
+    /// Reused 4-byte-aligned scratch buffer when `width % 4 != 0` (stock
+    /// `libNvEffectSdkCore.so` pads NV21 row pitch to 4 bytes).
+    padded_nv21: Vec<u8>,
 }
 
 impl Helper {
@@ -58,11 +113,19 @@ impl Helper {
         if nv21.len() < need {
             return Err("short NV21 frame".into());
         }
+        let pw = (w + 3) & !3;
+        let pneed = pw * h * 3 / 2;
+        let send_buf: &[u8] = if pw == w {
+            &nv21[..need]
+        } else {
+            pad_nv21_width(nv21, w, h, pw, &mut self.padded_nv21);
+            &self.padded_nv21[..pneed]
+        };
         let mut header = [0u8; 52];
         header[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        header[4..8].copy_from_slice(&(w as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&(pw as u32).to_le_bytes());
         header[8..12].copy_from_slice(&(h as u32).to_le_bytes());
-        header[12..16].copy_from_slice(&(need as u32).to_le_bytes());
+        header[12..16].copy_from_slice(&(pneed as u32).to_le_bytes());
         header[16..20].copy_from_slice(&smooth.clamp(0.0, 1.0).to_le_bytes());
         header[20..24].copy_from_slice(&whiten.clamp(0.0, 1.0).to_le_bytes());
         header[24..28].copy_from_slice(&rosy.clamp(0.0, 1.0).to_le_bytes());
@@ -74,7 +137,7 @@ impl Helper {
         header[48..52].copy_from_slice(&warp.matte.clamp(0.0, 1.0).to_le_bytes());
         self.stdin
             .write_all(&header)
-            .and_then(|_| self.stdin.write_all(&nv21[..need]))
+            .and_then(|_| self.stdin.write_all(send_buf))
             .and_then(|_| self.stdin.flush())
             .map_err(|e| format!("Meishe helper write: {e}"))?;
         let mut rh = [0u8; 8];
@@ -96,13 +159,21 @@ impl Helper {
                 String::from_utf8_lossy(&payload).trim()
             ));
         }
-        if len != need {
-            return Err(format!("Meishe helper returned {len} bytes, expected {need}"));
+        if len != pneed {
+            return Err(format!("Meishe helper returned {len} bytes, expected {pneed}"));
         }
-        nv21.resize(need, 0);
-        self.stdout
-            .read_exact(&mut nv21[..need])
-            .map_err(|e| format!("Meishe helper payload: {e}"))?;
+        if pw == w {
+            nv21.resize(need, 0);
+            self.stdout
+                .read_exact(&mut nv21[..need])
+                .map_err(|e| format!("Meishe helper payload: {e}"))?;
+        } else {
+            self.padded_nv21.resize(pneed, 0);
+            self.stdout
+                .read_exact(&mut self.padded_nv21[..pneed])
+                .map_err(|e| format!("Meishe helper payload: {e}"))?;
+            unpad_nv21_width(&self.padded_nv21, pw, h, w, nv21);
+        }
         Ok(())
     }
 
@@ -255,6 +326,7 @@ impl MeisheClient {
             stdin,
             stdout,
             nv21: Vec::new(),
+            padded_nv21: Vec::new(),
         })
     }
 
@@ -364,4 +436,48 @@ impl Drop for MeisheClient {
 #[allow(dead_code)]
 fn _path_exists(path: &Path) -> bool {
     path.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_unpad_nv21_width_1402x1040_roundtrip() {
+        let w = 1402usize;
+        let h = 1040usize;
+        let pw = (w + 3) & !3;
+        assert_eq!(pw, 1404);
+        assert_eq!((1400usize + 3) & !3, 1400);
+        assert_eq!((1632usize + 3) & !3, 1632);
+
+        let y_len = w * h;
+        let need = y_len + y_len / 2;
+        let mut src = vec![0u8; need];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * w + x] = ((x + y * 3) & 0xff) as u8;
+            }
+        }
+        for y in 0..(h / 2) {
+            for x in (0..w).step_by(2) {
+                src[y_len + y * w + x] = ((x + y + 10) & 0xff) as u8;
+                src[y_len + y * w + x + 1] = ((x + y + 200) & 0xff) as u8;
+            }
+        }
+
+        let mut padded = Vec::new();
+        pad_nv21_width(&src, w, h, pw, &mut padded);
+        assert_eq!(padded.len(), pw * h * 3 / 2);
+        // Verify replicated right edge matches last Y pixel and last (V, U) pair.
+        assert_eq!(padded[w], src[w - 1]);
+        assert_eq!(padded[w + 1], src[w - 1]);
+        let py_len = pw * h;
+        assert_eq!(padded[py_len + w], src[y_len + w - 2]);
+        assert_eq!(padded[py_len + w + 1], src[y_len + w - 1]);
+
+        let mut roundtrip = Vec::new();
+        unpad_nv21_width(&padded, pw, h, w, &mut roundtrip);
+        assert_eq!(roundtrip, src);
+    }
 }
