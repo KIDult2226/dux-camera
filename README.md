@@ -9,7 +9,7 @@
 > **Y900 / 8E (SM8750) 专用 / specific**
 > - Y900 Braun services (`ov02b10`/`ov13b10`/`sc820acs`), `/dev/video16` Iris hardware H.264/HEVC recording, AAC audio via PulseAudio + libfdk-aac, live stock beauty/bokeh, ArcSoft HDRD/BST filters and Meishe front-beauty broker; 3x tablet controls, recording + still capture, front-mirror control; validated on Y900.
 >
-> **Branch**: `main` (`1df5c1e`) · **Distribution**: local `[y900-local]` package `dux-camera` (source cache; no GitHub release); firmware and stock `.so` assets are not redistributed.
+> **Branch**: `main` (packaged commit `8cf420e`) · **Public repo**: [`KIDult2226/dux-camera`](https://github.com/KIDult2226/dux-camera) · **Release**: [`y900-device-support-20261230`](https://github.com/KIDult2226/y900-porting/releases/tag/y900-device-support-20261230) (`dux-camera-0.1.0.r47.g8cf420e-1-aarch64.pkg.tar.zst`); firmware and stock `.so` assets are not redistributed.
 
 ---
 
